@@ -170,8 +170,78 @@ def parse_ss(link: str, idx: int = 0) -> V2RayNode:
     return V2RayNode(id=f"node-{idx}-{server}-{port}", name=name, protocol="ss", server=server, port=port, outbound=outbound)
 
 
+def parse_wireguard_conf(text: str, idx: int = 0) -> V2RayNode:
+    """Parse a standard WireGuard .conf ([Interface] + [Peer]) into a sing-box endpoint node."""
+    section = ""
+    iface: dict[str, str] = {}
+    peer: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low == "[interface]":
+            section = "interface"
+            continue
+        if low == "[peer]":
+            section = "peer"
+            continue
+        if "=" not in line:
+            continue
+        k, v = [p.strip() for p in line.split("=", 1)]
+        if section == "interface":
+            iface[k.lower()] = v
+        elif section == "peer":
+            peer[k.lower()] = v
+
+    priv = iface.get("privatekey", "")
+    addr_raw = iface.get("address", "")
+    pub = peer.get("publickey", "")
+    endpoint = peer.get("endpoint", "")
+    if not (priv and addr_raw and pub and endpoint):
+        raise ValueError("Invalid WireGuard config: missing PrivateKey, Address, PublicKey, or Endpoint.")
+
+    host, _, port_s = endpoint.rpartition(":")
+    host = host.strip("[]")
+    port = int(port_s) if port_s.isdigit() else 51820
+    addresses = [a.strip() for a in addr_raw.split(",") if a.strip()]
+    v4_only = [a for a in addresses if ":" not in a] or addresses[:1]
+
+    wg_peer: dict = {
+        "address": host,
+        "port": port,
+        "public_key": pub,
+        "persistent_keepalive_interval": int(peer.get("persistentkeepalive") or 25),
+        "allowed_ips": ["0.0.0.0/0", "::/0"],
+    }
+    if peer.get("presharedkey"):
+        wg_peer["pre_shared_key"] = peer["presharedkey"]
+
+    ep = {
+        "type": "wireguard",
+        "tag": "proxy",
+        "address": v4_only,
+        "private_key": priv,
+        "mtu": int(iface.get("mtu") or 1380),
+        "peers": [wg_peer],
+    }
+    return V2RayNode(
+        id=f"node-{idx}-{host}-{port}",
+        name=f"WireGuard {host}:{port}",
+        protocol="wireguard",
+        server=host,
+        port=port,
+        outbound={"_wireguard_endpoint": ep},
+    )
+
+
 def parse_links(text: str, start_idx: int = 0) -> list[V2RayNode]:
-    """Parse one or more VLESS/VMess/Trojan/SS links from newline-separated text."""
+    """Parse VLESS/VMess/Trojan/SS links or a WireGuard .conf block."""
+    if "[interface]" in text.lower() and "[peer]" in text.lower():
+        try:
+            return [parse_wireguard_conf(text, start_idx)]
+        except Exception:  # noqa: BLE001
+            return []
     nodes: list[V2RayNode] = []
     for line in text.splitlines():
         line = line.strip()

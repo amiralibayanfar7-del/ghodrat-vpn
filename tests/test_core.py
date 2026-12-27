@@ -12,7 +12,7 @@ os.environ["GHODRAT_DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import windscribe_api as w  # noqa: E402
-from config_builder import PROXY_PORT, TUN_MTU, TUN_NAME, ResolvedHost, build_config, build_v2ray_config, parent_domain  # noqa: E402
+from config_builder import PROXY_PORT, TUN_MTU, TUN_NAME, WG_MTU, ResolvedHost, build_config, build_v2ray_config, build_wireguard_config, parent_domain  # noqa: E402
 from last_location import UserSettings, load_settings, save_settings  # noqa: E402
 from net_utils import is_valid_public_ip, resolve_one  # noqa: E402
 from v2ray_parser import parse_links  # noqa: E402
@@ -170,10 +170,12 @@ class V2RayParserTests(unittest.TestCase):
         vmess_payload = base64.b64encode(
             json.dumps({"v": "2", "ps": "DE-VMess", "add": "1.2.3.4", "port": "443", "id": "11111111-1111-1111-1111-111111111111", "net": "ws", "host": "cdn.example.com", "path": "/ws", "tls": "tls"}).encode()
         ).decode()
-        l1 = "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#RealityNode"
-        l2 = f"vmess://{vmess_payload}"
-        l3 = "trojan://secretpass@9.10.11.12:443?sni=trojan.example.com#TrojanNode"
-        nodes = parse_links(l1 + "\n" + l2 + "\n" + l3)
+        text = "\n".join([
+            "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#RealityNode",
+            f"vmess://{vmess_payload}",
+            "trojan://secretpass@9.10.11.12:443?sni=trojan.example.com#TrojanNode",
+        ])
+        nodes = parse_links(text)
         self.assertEqual(len(nodes), 3)
         self.assertEqual(nodes[0].name, "RealityNode")
         self.assertEqual(nodes[0].outbound["tls"]["reality"]["public_key"], "PUBKEY")
@@ -183,6 +185,60 @@ class V2RayParserTests(unittest.TestCase):
         cfg = build_v2ray_config(nodes[0].outbound, "log.txt", ["python.exe"], mode="proxy", bypass_iran=True)
         self.assertEqual(cfg["outbounds"][0]["type"], "vless")
         self.assertEqual(cfg["inbounds"][0]["listen_port"], PROXY_PORT)
+
+    def test_parse_wireguard_conf_and_build_config(self):
+        conf = """
+[Interface]
+PrivateKey = cLvZAAOdfNyDmjrpLRXXsJT26bu/t0fv3joOT72Bs3I=
+Address = 100.64.0.2/32, fd00::2/128
+
+[Peer]
+PublicKey = aNkXKwbYNE2cI+NUhUZX59zcRk+HG09iN1nE75aUXzA=
+PresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint = 198.44.142.51:443
+"""
+        nodes = parse_links(conf)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0].protocol, "wireguard")
+        ep = nodes[0].outbound["_wireguard_endpoint"]
+        cfg = build_wireguard_config(ep, "log.txt", ["python.exe"], mode="tun", bypass_iran=True)
+        self.assertEqual(cfg["endpoints"][0]["type"], "wireguard")
+        self.assertEqual(cfg["endpoints"][0]["mtu"], WG_MTU)
+        self.assertNotIn({"network": "udp", "action": "reject"}, cfg["route"]["rules"])
+
+    def test_parse_mobile_server_list_with_wg_nodes(self):
+        data = [
+            {
+                "id": 3,
+                "name": "Germany",
+                "country_code": "DE",
+                "premium_only": 0,
+                "groups": [
+                    {
+                        "id": 30,
+                        "city": "Frankfurt",
+                        "nick": "Castle",
+                        "pro": 0,
+                        "nodes": [
+                            {
+                                "hostname": "de-040.totallyacdn.com",
+                                "ip": "146.70.62.65",
+                                "ip2": "146.70.62.66",
+                                "ip3": "146.70.62.67",
+                                "wg_pubkey": "ServerPubKey123=",
+                                "weight": 1,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+        locs = w.parse_server_list(data)
+        self.assertEqual(len(locs), 1)
+        dc = locs[0].datacenters[0]
+        self.assertEqual(len(dc.wg_nodes), 1)
+        self.assertEqual(dc.wg_nodes[0].endpoint_ip, "146.70.62.66")
+        self.assertEqual(dc.wg_nodes[0].wg_pubkey, "ServerPubKey123=")
 
 
 if __name__ == "__main__":
