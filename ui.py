@@ -1,4 +1,8 @@
-"""Flet UI for Ghodrat VPN (قدرت) with bilingual FA/EN support, Proxy + TUN modes, and Smart Auto-Select."""
+"""Flet UI for Ghodrat VPN (قدرت) v1.1.0:
+- Supports VLESS / VMess / Trojan / Shadowsocks links & subscriptions (works on ADSL without Windscribe!)
+- Supports Windscribe HTTPS proxy accounts
+- Proxy mode (no admin, no TUN conflicts) + TUN mode (MTU 1400) + Iran (.ir) bypass
+"""
 from __future__ import annotations
 
 import asyncio
@@ -15,11 +19,12 @@ from fetch_engine import VERSION, download_engine
 import last_location
 from last_location import UserSettings, load_settings, save_settings
 from main import elevate, is_admin
-from net_utils import best_latency_async, intercepted, public_ip_via_tunnel
+from net_utils import best_latency_async, intercepted, public_ip_via_tunnel, tcp_ping_async
 from paths import APP_TITLE, DOMAIN_CACHE, ENGINE_EXE, ICON_PATH, LOG_DIR
 from secrets_store import SecretStore, StoredSecrets
 import single_instance
 from tray import TrayIcon
+from v2ray_parser import V2RayNode, fetch_subscription, load_nodes, parse_links, save_nodes
 from windscribe_api import ApiError, NetworkError, ProxyCreds, WindscribeApi
 
 log = logging.getLogger("ui")
@@ -27,11 +32,12 @@ ACTIVE = ("connecting", "connected", "reconnecting")
 
 TEXTS = {
     "fa": {
-        "subtitle": "ورود با اکانت Windscribe",
+        "subtitle": "ورود با اکانت Windscribe یا استفاده مستقیم از کانفیگ V2Ray",
         "username": "نام کاربری",
         "password": "رمز عبور (ذخیره نمی‌شود)",
         "2fa": "کد تایید دو مرحله‌ای (اختیاری)",
-        "sign_in": "ورود",
+        "sign_in": "ورود به Windscribe",
+        "use_v2ray": "ورود با لینک کانفیگ (VLESS / VMess / Trojan)",
         "signing_in": "در حال ورود…",
         "retry_saved": "تلاش مجدد با ورود ذخیره‌شده",
         "connect": "اتصال",
@@ -54,13 +60,22 @@ TEXTS = {
         "admin_needed": "حالت TUN نیاز به دسترسی ادمین دارد. برنامه با دسترسی ادمین باز شود؟",
         "footer_proxy": "حالت پروکسی فعال است: بدون نیاز به ادمین و بدون تداخل با سایر VPNها.",
         "footer_tun": "حالت TUN فعال است: ترافیک TCP کل سیستم از تونل عبور می‌کند.",
+        "tab_configs": "کانفیگ‌های من (V2Ray)",
+        "tab_ws": "Windscribe",
+        "add_config": "افزودن لینک / اشتراک",
+        "ping_configs": "تست پینگ کانفیگ‌ها",
+        "paste_hint": "لینک vless:// ، vmess:// ، trojan:// ، ss:// یا آدرس اشتراک https:// را وارد کنید:",
+        "import_btn": "افزودن",
+        "cancel": "انصراف",
+        "no_configs": "هنوز کانفیگی اضافه نکرده‌اید. روی «افزودن لینک / اشتراک» بزنید.",
     },
     "en": {
-        "subtitle": "Sign in with your Windscribe account",
+        "subtitle": "Sign in with Windscribe or use V2Ray configs directly",
         "username": "Username",
         "password": "Password (never saved)",
         "2fa": "2FA code (if enabled)",
-        "sign_in": "Sign in",
+        "sign_in": "Sign in to Windscribe",
+        "use_v2ray": "Use V2Ray Configs (VLESS / VMess / Trojan)",
         "signing_in": "Signing in…",
         "retry_saved": "Try saved sign-in again",
         "connect": "Connect",
@@ -83,6 +98,14 @@ TEXTS = {
         "admin_needed": "TUN mode requires Administrator rights. Relaunch as Admin?",
         "footer_proxy": "Proxy mode: no admin required and no TUN adapter conflicts.",
         "footer_tun": "TUN mode: all system TCP traffic is routed through the tunnel.",
+        "tab_configs": "My Configs (V2Ray)",
+        "tab_ws": "Windscribe",
+        "add_config": "Add Link / Subscription",
+        "ping_configs": "Ping Configs",
+        "paste_hint": "Paste vless://, vmess://, trojan://, ss:// links or subscription https:// URL:",
+        "import_btn": "Import",
+        "cancel": "Cancel",
+        "no_configs": "No configs yet. Tap 'Add Link / Subscription' to import.",
     },
 }
 
@@ -116,6 +139,10 @@ class App:
         self.pings: dict = {}
         self.ping_texts: dict = {}
         self.rows: dict = {}
+        self.nodes: list[V2RayNode] = load_nodes()
+        self.selected_node: V2RayNode | None = self.nodes[0] if self.nodes else None
+        self.node_pings: dict[str, int | None] = {}
+        self.source_mode = "v2ray" if self.nodes else "windscribe"
         self.state = "idle"
         self.attempt = 0
         self.scan_task = None
@@ -126,13 +153,13 @@ class App:
         self.downloading = False
 
         page.title = APP_TITLE
-        page.window.width, page.window.height = 430, 820
+        page.window.width, page.window.height = 440, 840
         page.window.resizable = page.window.maximizable = False
         page.window.prevent_close = True
         page.window.on_event = self.on_window
         page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#10B981", font_family="Segoe UI")
         page.theme_mode = ft.ThemeMode.DARK if self.settings.dark_mode else ft.ThemeMode.LIGHT
-        page.padding = 18
+        page.padding = 16
         page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
         self.build()
         self.tray = TrayIcon(lambda: self.q.put(("show", "")), lambda: self.q.put(("quit", "")))
@@ -156,23 +183,28 @@ class App:
             log.exception("Could not set the window icon")
 
     def build(self) -> None:
-        field = dict(width=330, border_radius=14, filled=True)
+        field = dict(width=340, border_radius=14, filled=True)
         self.in_user = ft.TextField(label=self.t("username"), **field)
         self.in_pass = ft.TextField(
             label=self.t("password"), password=True, can_reveal_password=True, on_submit=self.sign_in, **field
         )
         self.in_2fa = ft.TextField(label=self.t("2fa"), on_submit=self.sign_in, **field)
-        self.in_btn = ft.FilledButton(self.t("sign_in"), width=330, height=48, on_click=self.sign_in)
+        self.in_btn = ft.FilledButton(self.t("sign_in"), width=340, height=46, on_click=self.sign_in)
+        self.v2ray_entry_btn = ft.OutlinedButton(
+            self.t("use_v2ray"), icon=ft.Icons.VPN_KEY, width=340, height=46, on_click=self.enter_v2ray_mode
+        )
         self.in_err = ft.Text(color=ft.Colors.ERROR, text_align=ft.TextAlign.CENTER, selectable=True)
         self.retry_btn = ft.OutlinedButton(
-            self.t("retry_saved"), icon=ft.Icons.REFRESH, width=330, visible=False, on_click=self.restore
+            self.t("retry_saved"), icon=ft.Icons.REFRESH, width=340, visible=False, on_click=self.restore
         )
-        self.login_sub = ft.Text(self.t("subtitle"), color=ft.Colors.ON_SURFACE_VARIANT)
+        self.login_sub = ft.Text(self.t("subtitle"), color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER)
         self.login = ft.Column(
             [
-                ft.Icon(ft.Icons.BOLT, size=72, color=ft.Colors.PRIMARY),
-                ft.Text("قدرت | Ghodrat", size=30, weight=ft.FontWeight.BOLD),
+                ft.Icon(ft.Icons.BOLT, size=68, color=ft.Colors.PRIMARY),
+                ft.Text("قدرت | Ghodrat", size=28, weight=ft.FontWeight.BOLD),
                 self.login_sub,
+                self.v2ray_entry_btn,
+                ft.Divider(height=8),
                 self.in_user,
                 self.in_pass,
                 self.in_2fa,
@@ -182,33 +214,32 @@ class App:
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             alignment=ft.MainAxisAlignment.CENTER,
-            spacing=12,
+            spacing=10,
             expand=True,
             scroll=ft.ScrollMode.AUTO,
         )
 
-        self.power_icon = ft.Icon(ft.Icons.POWER_SETTINGS_NEW, size=50)
-        self.spinner = ft.ProgressRing(width=136, height=136, stroke_width=3, visible=False)
+        self.power_icon = ft.Icon(ft.Icons.POWER_SETTINGS_NEW, size=46)
+        self.spinner = ft.ProgressRing(width=124, height=124, stroke_width=3, visible=False)
         self.core = ft.Container(
             self.power_icon,
-            width=106,
-            height=106,
-            border_radius=53,
+            width=96,
+            height=96,
+            border_radius=48,
             alignment=ft.Alignment.CENTER,
             ink=True,
             on_click=self.toggle,
             animate=ft.Animation(300),
-            tooltip="Connect / Disconnect",
         )
         self.halo = ft.Container(
             self.core,
-            width=136,
-            height=136,
-            border_radius=68,
+            width=124,
+            height=124,
+            border_radius=62,
             alignment=ft.Alignment.CENTER,
             animate=ft.Animation(300),
         )
-        self.title = ft.Text(size=22, weight=ft.FontWeight.BOLD)
+        self.title = ft.Text(size=20, weight=ft.FontWeight.BOLD)
         self.info = ft.Text(
             size=12, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER, max_lines=3, selectable=True
         )
@@ -217,7 +248,7 @@ class App:
             "Download sing-box", icon=ft.Icons.DOWNLOAD, on_click=self.download, visible=False
         )
         self.mode_dd = ft.Dropdown(
-            width=370,
+            width=390,
             border_radius=14,
             value=self.settings.mode,
             options=[
@@ -229,11 +260,32 @@ class App:
         self.bypass_sw = ft.Switch(
             label=self.t("bypass_iran"), value=self.settings.bypass_iran, on_change=self.bypass_changed
         )
-        self.button = ft.FilledButton(self.t("connect"), width=370, height=46, on_click=self.toggle)
+
+        self.tab_v2ray_btn = ft.FilledButton(
+            self.t("tab_configs"), expand=True, on_click=lambda _e: self.switch_source("v2ray")
+        )
+        self.tab_ws_btn = ft.OutlinedButton(
+            self.t("tab_ws"), expand=True, on_click=lambda _e: self.switch_source("windscribe")
+        )
+
+        self.add_cfg_btn = ft.OutlinedButton(
+            self.t("add_config"), icon=ft.Icons.ADD, expand=True, on_click=self.open_import_dialog
+        )
+        self.ping_cfg_btn = ft.OutlinedButton(
+            self.t("ping_configs"), icon=ft.Icons.SPEED, expand=True, on_click=self.ping_all_nodes
+        )
+        self.nodes_list = ft.ListView(expand=True, spacing=6)
+        self.v2ray_panel = ft.Column(
+            [ft.Row([self.add_cfg_btn, self.ping_cfg_btn], spacing=8), self.nodes_list],
+            expand=True,
+            spacing=8,
+            visible=False,
+        )
+
         self.country = ft.Dropdown(
             label=self.t("country"),
-            width=370,
-            menu_height=300,
+            width=390,
+            menu_height=280,
             border_radius=14,
             enable_filter=True,
             editable=True,
@@ -246,6 +298,14 @@ class App:
         self.auto_btn = ft.OutlinedButton(
             self.t("auto_best"), icon=ft.Icons.AUTO_AWESOME, expand=True, on_click=self.auto_pick_fastest
         )
+        self.ws_panel = ft.Column(
+            [self.country, ft.Row([self.best_btn, self.auto_btn], spacing=8), self.cities],
+            expand=True,
+            spacing=6,
+            visible=True,
+        )
+
+        self.button = ft.FilledButton(self.t("connect"), width=390, height=46, on_click=self.toggle)
         self.footer_txt = ft.Text(
             self.t("footer_proxy" if self.settings.mode == "proxy" else "footer_tun"),
             size=11,
@@ -279,7 +339,7 @@ class App:
             [
                 ft.Row(
                     [
-                        ft.Text("قدرت", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
+                        ft.Text("قدرت v1.1", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
                         ft.Container(expand=True),
                         ft.IconButton(ft.Icons.TRANSLATE, tooltip="FA / EN", on_click=self.toggle_lang),
                         ft.IconButton(ft.Icons.PERSON_OUTLINE, tooltip="Profile", on_click=self.show_profile),
@@ -288,29 +348,29 @@ class App:
                         ft.IconButton(ft.Icons.LOGOUT, tooltip="Sign out", on_click=self.sign_out),
                     ]
                 ),
-                ft.Stack([self.halo, self.spinner], width=136, height=136),
+                ft.Stack([self.halo, self.spinner], width=124, height=124),
                 self.title,
                 self.info,
                 self.download_btn,
                 self.speed_text,
                 self.mode_dd,
                 self.bypass_sw,
-                self.country,
-                ft.Row([self.best_btn, self.auto_btn], spacing=8),
-                self.cities,
+                ft.Row([self.tab_v2ray_btn, self.tab_ws_btn], spacing=8),
+                self.v2ray_panel,
+                self.ws_panel,
                 self.button,
                 self.footer_txt,
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=7,
+            spacing=6,
             expand=True,
             visible=False,
         )
 
         self.scan_text = ft.Text(size=12, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER)
-        self.scan_bar = ft.ProgressBar(width=370)
+        self.scan_bar = ft.ProgressBar(width=390)
         self.scan_btn = ft.FilledButton(
-            self.t("scan_all"), icon=ft.Icons.REFRESH, width=370, height=46, on_click=self.start_scan
+            self.t("scan_all"), icon=ft.Icons.REFRESH, width=390, height=46, on_click=self.start_scan
         )
         self.ranked = ft.ListView(expand=True, spacing=6)
         self.ranking = ft.Column(
@@ -337,6 +397,139 @@ class App:
         self.login.visible = False
         self.set_state("idle")
 
+    def enter_v2ray_mode(self, _e=None) -> None:
+        self.switch_source("v2ray")
+        self.screen(self.main)
+
+    def switch_source(self, mode: str) -> None:
+        if mode == "windscribe" and not self.sess:
+            self.screen(self.login)
+            return
+        self.source_mode = mode
+        self.v2ray_panel.visible = mode == "v2ray"
+        self.ws_panel.visible = mode == "windscribe"
+        if mode == "v2ray":
+            self.render_nodes()
+        self.refresh_button()
+        self.page.update()
+
+    def render_nodes(self) -> None:
+        if not self.nodes:
+            self.nodes_list.controls = [
+                ft.Container(
+                    ft.Text(self.t("no_configs"), color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER),
+                    padding=20,
+                    alignment=ft.Alignment.CENTER,
+                )
+            ]
+            self.page.update()
+            return
+        items = []
+        for n in self.nodes:
+            ping = self.node_pings.get(n.id)
+            ping_str = f"{ping} ms" if ping else (self.t("no_reply") if n.id in self.node_pings else "")
+            is_sel = self.selected_node is not None and self.selected_node.id == n.id
+            items.append(
+                ft.Container(
+                    ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(n.name, weight=ft.FontWeight.W_500, max_lines=1),
+                                    ft.Text(f"{n.protocol.upper()} • {n.server}:{n.port}", size=11, color=ft.Colors.OUTLINE),
+                                ],
+                                expand=True,
+                                spacing=2,
+                            ),
+                            ft.Text(ping_str, size=12),
+                            ft.IconButton(
+                                ft.Icons.DELETE_OUTLINE,
+                                icon_size=18,
+                                on_click=lambda _e, nid=n.id: self.delete_node(nid),
+                            ),
+                        ]
+                    ),
+                    padding=10,
+                    border_radius=12,
+                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_sel else ft.Colors.SURFACE_CONTAINER,
+                    ink=True,
+                    on_click=lambda _e, node=n: self.select_node(node),
+                )
+            )
+        self.nodes_list.controls = items
+        self.refresh_button()
+        self.page.update()
+
+    def select_node(self, node: V2RayNode) -> None:
+        self.selected_node = node
+        self.render_nodes()
+
+    def delete_node(self, node_id: str) -> None:
+        self.nodes = [n for n in self.nodes if n.id != node_id]
+        save_nodes(self.nodes)
+        if self.selected_node and self.selected_node.id == node_id:
+            self.selected_node = self.nodes[0] if self.nodes else None
+        self.render_nodes()
+
+    def open_import_dialog(self, _e=None) -> None:
+        inp = ft.TextField(
+            label=self.t("paste_hint"),
+            multiline=True,
+            min_lines=3,
+            max_lines=6,
+            width=340,
+            border_radius=12,
+        )
+        err = ft.Text(color=ft.Colors.ERROR, size=12)
+
+        async def do_import(_e=None) -> None:
+            raw = (inp.value or "").strip()
+            if not raw:
+                return
+            try:
+                if raw.lower().startswith(("http://", "https://")):
+                    added = await asyncio.to_thread(fetch_subscription, raw, 12.0, len(self.nodes))
+                else:
+                    added = parse_links(raw, start_idx=len(self.nodes))
+                if not added:
+                    err.value = "لینک معتبری پیدا نشد / No valid links found."
+                    err.update()
+                    return
+                self.nodes.extend(added)
+                save_nodes(self.nodes)
+                if not self.selected_node:
+                    self.selected_node = self.nodes[0]
+                self.page.pop_dialog()
+                self.render_nodes()
+            except Exception as ex:  # noqa: BLE001
+                err.value = str(ex)
+                err.update()
+
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text(self.t("add_config"), size=16),
+                content=ft.Column([inp, err], tight=True, spacing=8),
+                actions=[
+                    ft.TextButton(self.t("cancel"), on_click=lambda _e: self.page.pop_dialog()),
+                    ft.FilledButton(self.t("import_btn"), on_click=lambda _e: self.page.run_task(do_import)),
+                ],
+            )
+        )
+
+    async def ping_all_nodes(self, _e=None) -> None:
+        if not self.nodes:
+            return
+        self.node_pings = {}
+        for n in self.nodes:
+            ms = await tcp_ping_async(n.server, n.port)
+            self.node_pings[n.id] = ms
+        self.nodes.sort(key=lambda n: self.node_pings.get(n.id) or float("inf"))
+        if self.nodes and self.node_pings.get(self.nodes[0].id):
+            self.selected_node = self.nodes[0]
+        save_nodes(self.nodes)
+        self.render_nodes()
+
     def toggle_lang(self, _e=None) -> None:
         self.settings.language = "en" if self.settings.language == "fa" else "fa"
         save_settings(self.settings)
@@ -344,17 +537,23 @@ class App:
         self.in_pass.label = self.t("password")
         self.in_2fa.label = self.t("2fa")
         self.in_btn.content = self.t("sign_in")
+        self.v2ray_entry_btn.content = self.t("use_v2ray")
         self.login_sub.value = self.t("subtitle")
         self.country.label = self.t("country")
         self.best_btn.content = self.t("best_servers")
         self.auto_btn.content = self.t("auto_best")
         self.scan_btn.content = self.t("scan_all")
+        self.tab_v2ray_btn.content = self.t("tab_configs")
+        self.tab_ws_btn.content = self.t("tab_ws")
+        self.add_cfg_btn.content = self.t("add_config")
+        self.ping_cfg_btn.content = self.t("ping_configs")
         self.bypass_sw.label = self.t("bypass_iran")
         self.mode_dd.options = [
             ft.DropdownOption(key="proxy", text=self.t("mode_proxy")),
             ft.DropdownOption(key="tun", text=self.t("mode_tun")),
         ]
         self.footer_txt.value = self.t("footer_proxy" if self.settings.mode == "proxy" else "footer_tun")
+        self.render_nodes()
         self.set_state(self.state, self.info.value or "")
 
     def mode_changed(self, _e=None) -> None:
@@ -437,8 +636,12 @@ class App:
             return sess, creds, self.api.get_server_list(sess)
 
         self.retry_btn.visible = False
+        if self.nodes:
+            self.switch_source("v2ray")
+            self.screen(self.main)
+            return
         self.screen(self.busy)
-        for delay in (3, 5, 10, None):
+        for delay in (3, 5, None):
             try:
                 result = await asyncio.to_thread(work)
                 break
@@ -446,7 +649,7 @@ class App:
                 log.warning("Could not restore session: %s", e)
                 if delay is None:
                     self.retry_btn.visible = True
-                    return self.login_error("Can’t reach Windscribe. Your sign-in is still saved.")
+                    return self.login_error("Can’t reach Windscribe. You can still use V2Ray configs.")
                 await asyncio.sleep(delay)
             except Exception as e:  # noqa: BLE001
                 log.exception("Could not restore session")
@@ -475,6 +678,7 @@ class App:
         self.profile_data.value = data[0].upper() + data[1:]
         self.country.options = [ft.DropdownOption(key=n, text=n) for n in self.usable]
         self.pings = {}
+        self.switch_source("windscribe")
         self.screen(self.main)
         if self.usable:
             self.select_last_location()
@@ -671,10 +875,14 @@ class App:
         self.screen(self.main)
 
     def label(self) -> str:
-        return f"{self.country.value}, {self.selected.display_name}"
+        if self.source_mode == "v2ray" and self.selected_node:
+            return self.selected_node.name
+        if self.selected:
+            return f"{self.country.value}, {self.selected.display_name}"
+        return ""
 
     def switching(self) -> bool:
-        return self.state == "connected" and self.selected is not None and self.label() != self.active
+        return self.state == "connected" and bool(self.label()) and self.label() != self.active
 
     async def toggle(self, _e=None) -> None:
         if self.state in ACTIVE and not self.switching():
@@ -682,25 +890,46 @@ class App:
             self.set_state("idle")
             await asyncio.to_thread(self.engine.stop)
             return
-        if not self.selected or self.downloading:
+        if self.downloading:
+            return
+        if self.source_mode == "v2ray" and not self.selected_node:
+            self.open_import_dialog()
+            return
+        if self.source_mode == "windscribe" and not self.selected:
             return
         if self.settings.mode == "tun" and not is_admin():
             self.set_state("error", self.t("admin_needed"))
             elevate()
             return
+
         self.attempt += 1
         mine, label = self.attempt, self.label()
         self.active = label
-        country, dc_id = self.country.value, self.selected.id
         self.set_state("connecting", label)
         self.stop_scan()
-        target = ConnectTarget(
-            label,
-            self.selected.tunnel_hostnames,
-            self.creds,
-            mode=self.settings.mode,
-            bypass_iran=self.settings.bypass_iran,
-        )
+
+        if self.source_mode == "v2ray":
+            assert self.selected_node is not None
+            target = ConnectTarget(
+                label=label,
+                hostnames=[],
+                creds=None,
+                mode=self.settings.mode,
+                bypass_iran=self.settings.bypass_iran,
+                v2ray_outbound=self.selected_node.outbound,
+            )
+            country, dc_id = None, None
+        else:
+            assert self.selected is not None
+            country, dc_id = self.country.value, self.selected.id
+            target = ConnectTarget(
+                label=label,
+                hostnames=self.selected.tunnel_hostnames,
+                creds=self.creds,
+                mode=self.settings.mode,
+                bypass_iran=self.settings.bypass_iran,
+            )
+
         try:
             await asyncio.to_thread(self.engine.start, target)
             if mine != self.attempt:
@@ -709,7 +938,8 @@ class App:
                 return
             ip = await asyncio.to_thread(public_ip_via_tunnel)
             if mine == self.attempt:
-                last_location.save(country, dc_id)
+                if country is not None and dc_id is not None:
+                    last_location.save(country, dc_id)
                 self.set_state("connected", f"{label}\nIP: {ip}")
         except Exception as e:  # noqa: BLE001
             log.exception("Connection failed")
