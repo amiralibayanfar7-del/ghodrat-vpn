@@ -1,0 +1,161 @@
+import base64
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+
+os.environ["GHODRAT_DATA_DIR"] = tempfile.mkdtemp()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import windscribe_api as w  # noqa: E402
+from config_builder import PROXY_PORT, TUN_MTU, TUN_NAME, ResolvedHost, build_config, parent_domain  # noqa: E402
+from last_location import UserSettings, load_settings, save_settings  # noqa: E402
+from net_utils import is_valid_public_ip, resolve_one  # noqa: E402
+
+
+class FakeResp:
+    def __init__(self, body, status=200):
+        self.status, self._b = status, body.encode()
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class FakeOpener:
+    def __init__(self, routes, fail_hosts=()):
+        self.routes, self.fail_hosts, self.requests = routes, fail_hosts, []
+
+    def open(self, req, timeout=0):
+        self.requests.append(req)
+        url = req.full_url
+        if any(h in url for h in self.fail_hosts):
+            raise urllib.error.URLError("blocked")
+        for key, resp in self.routes.items():
+            if key in url:
+                return resp if isinstance(resp, FakeResp) else FakeResp(json.dumps(resp))
+        raise urllib.error.URLError("no route " + url)
+
+
+SERVERS = [
+    {
+        "id": 2,
+        "name": "Poland",
+        "country_code": "PL",
+        "premium_only": 0,
+        "groups": [
+            {
+                "id": 20,
+                "city": "Warsaw",
+                "nick": "Mazovia",
+                "pro": 0,
+                "hosts": [
+                    {"hostname": "a.totallyacdn.com", "weight": 1},
+                    {"hostname": "b.totallyacdn.com", "weight": 5},
+                    {"hostname": "c.totallyacdn.com", "weight": 3},
+                    {"hostname": "d.totallyacdn.com", "weight": 4},
+                    {"hostname": "e.totallyacdn.com", "weight": 2},
+                ],
+            },
+            {"id": 21, "city": "Empty", "nick": "", "pro": 0, "hosts": []},
+        ],
+    },
+    {
+        "id": 1,
+        "name": "Albania",
+        "country_code": "AL",
+        "premium_only": 0,
+        "groups": [
+            {"id": 10, "city": "Tirana", "nick": "", "pro": 1, "hosts": [{"hostname": "t.totallyacdn.com", "weight": 1}]}
+        ],
+    },
+]
+
+
+class DnsAndSinkholeTests(unittest.TestCase):
+    def test_rejects_isp_sinkhole_and_private_ips(self):
+        self.assertFalse(is_valid_public_ip("10.10.34.35"))
+        self.assertFalse(is_valid_public_ip("10.10.34.34"))
+        self.assertFalse(is_valid_public_ip("192.168.1.1"))
+        self.assertFalse(is_valid_public_ip("172.16.0.5"))
+        self.assertFalse(is_valid_public_ip("127.0.0.1"))
+        self.assertFalse(is_valid_public_ip("100.64.0.1"))
+        self.assertFalse(is_valid_public_ip("0.0.0.0"))
+        self.assertFalse(is_valid_public_ip("not-an-ip"))
+        self.assertTrue(is_valid_public_ip("8.8.8.8"))
+        self.assertTrue(is_valid_public_ip("1.1.1.1"))
+
+    def test_doh_skips_sinkhole_answer_and_uses_next_provider(self):
+        op = FakeOpener(
+            {
+                "1.1.1.1": {"Answer": [{"type": 1, "data": "10.10.34.35"}]},
+                "dns.google": {"Answer": [{"type": 1, "data": "104.16.132.229"}]},
+            }
+        )
+        ip = resolve_one("us-central-152.totallyacdn.com", opener=op)
+        self.assertEqual(ip, "104.16.132.229")
+
+
+class SigningAndParsingTests(unittest.TestCase):
+    def test_client_auth_hash(self):
+        self.assertEqual(
+            w.client_auth_hash(1700000000),
+            hashlib.md5(("952b4412f002315aa50751032fcaab03" + "1700000000").encode()).hexdigest(),
+        )
+
+    def test_server_list_and_creds(self):
+        locs = w.parse_server_list(SERVERS)
+        self.assertEqual([l.name for l in locs], ["Albania", "Poland"])
+        warsaw = locs[1].datacenters[0]
+        self.assertEqual(
+            warsaw.tunnel_hostnames,
+            ["b.totallyacdn.com", "d.totallyacdn.com", "c.totallyacdn.com", "e.totallyacdn.com"],
+        )
+        c = w.parse_creds(
+            {"username": base64.b64encode(b"user").decode(), "password": base64.b64encode(b"p@ss").decode()}
+        )
+        self.assertEqual((c.username, c.password), ("user", "p@ss"))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_tun_mode_config(self):
+        hosts = [ResolvedHost("h1.totallyacdn.com", "203.0.113.1"), ResolvedHost("h2.totallyacdn.com", "203.0.113.2")]
+        c = build_config(hosts, "u", "p", "log.txt", ["python.exe"], mode="tun", bypass_iran=True)
+        tun = c["inbounds"][0]
+        self.assertEqual(tun["type"], "tun")
+        self.assertEqual(tun["interface_name"], TUN_NAME)
+        self.assertEqual(tun["mtu"], TUN_MTU)
+        self.assertIn({"domain_suffix": [".ir"], "action": "route", "outbound": "direct"}, c["route"]["rules"])
+        self.assertEqual(c["route"]["rules"][-1], {"network": "udp", "action": "reject"})
+
+    def test_proxy_mode_config(self):
+        hosts = [ResolvedHost("h1.totallyacdn.com", "203.0.113.1")]
+        c = build_config(hosts, "u", "p", "log.txt", ["python.exe"], mode="proxy", bypass_iran=False)
+        mixed = c["inbounds"][0]
+        self.assertEqual(mixed["type"], "mixed")
+        self.assertEqual(mixed["listen_port"], PROXY_PORT)
+        self.assertNotIn({"domain_suffix": [".ir"], "action": "route", "outbound": "direct"}, c["route"]["rules"])
+
+    def test_parent_domain(self):
+        self.assertEqual(parent_domain("us-central-001.totallyacdn.com"), "totallyacdn.com")
+
+
+class SettingsTests(unittest.TestCase):
+    def test_save_and_load_settings(self):
+        s = UserSettings(mode="tun", bypass_iran=False, language="en", dark_mode=False)
+        save_settings(s)
+        loaded = load_settings()
+        self.assertEqual(loaded, s)
+
+
+if __name__ == "__main__":
+    unittest.main()
