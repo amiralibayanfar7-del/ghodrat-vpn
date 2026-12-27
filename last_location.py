@@ -15,6 +15,7 @@ class UserSettings:
     bypass_iran: bool = True     # Direct route for .ir domains and LAN
     language: str = "fa"         # "fa" or "en"
     dark_mode: bool = True
+    ws_protocol: str = "wireguard"  # "wireguard" (blazing fast, bypasses SNI blocks) or "https"
 
 
 def save(country: str, dc_id: int) -> None:
@@ -43,11 +44,13 @@ def save_settings(settings: UserSettings) -> None:
 def load_settings() -> UserSettings:
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        ws_proto = data.get("ws_protocol", "wireguard")
         return UserSettings(
             mode=data.get("mode", "proxy") if data.get("mode") in ("proxy", "tun") else "proxy",
             bypass_iran=bool(data.get("bypass_iran", True)),
             language=data.get("language", "fa") if data.get("language") in ("fa", "en") else "fa",
             dark_mode=bool(data.get("dark_mode", True)),
+            ws_protocol=ws_proto if ws_proto in ("wireguard", "https") else "wireguard",
         )
     except (OSError, ValueError, TypeError):
         return UserSettings()
