@@ -4,10 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -75,12 +77,39 @@ class ProxyHost:
 
 
 @dataclass(frozen=True)
+class WgNode:
+    hostname: str
+    ip: str
+    ip2: str
+    ip3: str
+    wg_pubkey: str
+    weight: int = 1
+
+    @property
+    def endpoint_ip(self) -> str:
+        return self.ip2 or self.ip
+
+
+@dataclass(frozen=True)
+class WgInitResult:
+    preshared_key: str
+    allowed_ips: tuple = ("0.0.0.0/0", "::/0")
+
+
+@dataclass(frozen=True)
+class WgConnectResult:
+    address: str
+    dns_ip: str = ""
+
+
+@dataclass(frozen=True)
 class DataCenter:
     id: int
     city: str
     nick: str
     pro_only: bool
     hosts: tuple
+    wg_nodes: tuple = ()
 
     @property
     def display_name(self) -> str:
@@ -163,7 +192,20 @@ def parse_server_list(data) -> list:
                 hn = h.get("hostname") if isinstance(h, dict) else None
                 if hn and str(hn).strip():
                     hosts.append(ProxyHost(str(hn).strip(), _int(h.get("weight"), 1) or 1))
-            if not hosts:
+            wg_nodes = []
+            for n in g.get("nodes") or []:
+                if not isinstance(n, dict):
+                    continue
+                hn = str(n.get("hostname") or "").strip()
+                pub = str(n.get("wg_pubkey") or "").strip()
+                ip = str(n.get("ip") or "").strip()
+                ip2 = str(n.get("ip2") or "").strip()
+                ip3 = str(n.get("ip3") or "").strip()
+                if hn and pub and (ip2 or ip):
+                    wg_nodes.append(WgNode(hn, ip, ip2, ip3, pub, _int(n.get("weight"), 1) or 1))
+                if hn and not any(x.hostname == hn for x in hosts):
+                    hosts.append(ProxyHost(hn, _int(n.get("weight"), 1) or 1))
+            if not hosts and not wg_nodes:
                 continue
             dcs.append(
                 DataCenter(
@@ -172,6 +214,7 @@ def parse_server_list(data) -> list:
                     str(g.get("nick") or ""),
                     bool(_int(g.get("pro"), 0)),
                     tuple(hosts),
+                    tuple(wg_nodes),
                 )
             )
         if not dcs:
@@ -279,6 +322,75 @@ class WindscribeApi:
             path += "?alc=" + ",".join(session.alc)
         return parse_server_list(self._call("GET", lambda _t: path, None, assets=True))
 
+    def get_mobile_server_list(self, session: Session) -> list:
+        """Fetch server list with WireGuard node metadata (mob-v2), falling back to chrome list."""
+        if not session.loc_hash:
+            raise ApiError("No loc_hash in session; sign in again.")
+        path = f"serverlist/mob-v2/{1 if session.is_premium else 0}/{session.loc_hash}"
+        if session.alc:
+            path += "?alc=" + ",".join(session.alc)
+        try:
+            locs = parse_server_list(self._call("GET", lambda _t: path, None, assets=True))
+            if locs:
+                return locs
+        except (ApiError, OSError, ValueError):
+            pass
+        return self.get_server_list(session)
+
+    def wg_init(
+        self,
+        session_auth_hash: str,
+        wg_pubkey: str,
+        device_id: str,
+        force_init: bool = False,
+    ) -> WgInitResult:
+        """Register client WireGuard public key with Windscribe and retrieve PresharedKey."""
+        extra = {"wg_pubkey": wg_pubkey, "device_id": device_id}
+        if force_init:
+            extra["force_init"] = "1"
+        data = self._call(
+            "POST",
+            lambda t: signed_path("WgConfigs/init", t, True, extra),
+            None,
+            bearer=session_auth_hash,
+        )
+        d = data if isinstance(data, dict) else {}
+        cfg = d.get("config") if isinstance(d.get("config"), dict) else d
+        psk = str(cfg.get("PresharedKey") or cfg.get("preshared_key") or "").strip()
+        allowed = cfg.get("AllowedIPs") or cfg.get("allowed_ips") or ["0.0.0.0/0", "::/0"]
+        if isinstance(allowed, str):
+            allowed = [x.strip() for x in allowed.split(",") if x.strip()]
+        return WgInitResult(preshared_key=psk, allowed_ips=tuple(allowed))
+
+    def wg_connect(
+        self,
+        session_auth_hash: str,
+        wg_pubkey: str,
+        hostname: str,
+        device_id: str,
+        wg_ttl: str = "3600",
+    ) -> WgConnectResult:
+        """Allocate a WireGuard tunnel IP on the target Windscribe server."""
+        extra = {
+            "wg_pubkey": wg_pubkey,
+            "hostname": hostname,
+            "device_id": device_id,
+            "wg_ttl": wg_ttl,
+        }
+        data = self._call(
+            "POST",
+            lambda t: signed_path("WgConfigs/connect", t, True, extra),
+            None,
+            bearer=session_auth_hash,
+        )
+        d = data if isinstance(data, dict) else {}
+        cfg = d.get("config") if isinstance(d.get("config"), dict) else d
+        addr = str(cfg.get("Address") or cfg.get("address") or "").strip()
+        if not addr:
+            raise ApiError("WgConfigs/connect returned no tunnel Address.")
+        dns_ip = str(cfg.get("DNS") or cfg.get("dns") or "").strip()
+        return WgConnectResult(address=addr, dns_ip=dns_ip)
+
     def _call(self, method, path_factory, body, bearer=None, assets=False):
         candidates = []
         if self.working_domain:
@@ -352,3 +464,42 @@ class WindscribeApi:
         answers = doc.get("Answer") or []
         txt = answers[0].get("data") if answers else None
         return txt.strip().strip('"') if txt else None
+
+
+def get_or_create_wg_keys(engine_exe: Path, keys_path: Path) -> tuple[str, str, str]:
+    """Return cached (private_key, public_key, device_id), generating via sing-box if needed."""
+    try:
+        if keys_path.is_file():
+            d = json.loads(keys_path.read_text(encoding="utf-8"))
+            priv, pub, dev = d.get("private_key"), d.get("public_key"), d.get("device_id")
+            if priv and pub and dev:
+                return str(priv), str(pub), str(dev)
+    except (OSError, ValueError):
+        pass
+
+    res = subprocess.run(
+        [str(engine_exe), "generate", "wg-keypair"],
+        capture_output=True,
+        text=True,
+        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+    )
+    if res.returncode != 0:
+        raise ApiError(f"Failed to generate WireGuard keypair: {res.stderr.strip()}")
+    priv, pub = "", ""
+    for line in res.stdout.splitlines():
+        if line.startswith("PrivateKey:"):
+            priv = line.split(":", 1)[1].strip()
+        elif line.startswith("PublicKey:"):
+            pub = line.split(":", 1)[1].strip()
+    if not priv or not pub:
+        raise ApiError("sing-box generate wg-keypair returned unexpected output.")
+    dev = uuid.uuid4().hex
+    try:
+        keys_path.parent.mkdir(parents=True, exist_ok=True)
+        keys_path.write_text(
+            json.dumps({"private_key": priv, "public_key": pub, "device_id": dev}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return priv, pub, dev
