@@ -170,11 +170,10 @@ class V2RayParserTests(unittest.TestCase):
         vmess_payload = base64.b64encode(
             json.dumps({"v": "2", "ps": "DE-VMess", "add": "1.2.3.4", "port": "443", "id": "11111111-1111-1111-1111-111111111111", "net": "ws", "host": "cdn.example.com", "path": "/ws", "tls": "tls"}).encode()
         ).decode()
-        text = "\n".join([\n            "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#RealityNode",
-            f"vmess://{vmess_payload}",
-            "trojan://secretpass@9.10.11.12:443?sni=trojan.example.com#TrojanNode",
-        ])
-        nodes = parse_links(text)
+        l1 = "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#RealityNode"
+        l2 = f"vmess://{vmess_payload}"
+        l3 = "trojan://secretpass@9.10.11.12:443?sni=trojan.example.com#TrojanNode"
+        nodes = parse_links(l1 + "\n" + l2 + "\n" + l3)
         self.assertEqual(len(nodes), 3)
         self.assertEqual(nodes[0].name, "RealityNode")
         self.assertEqual(nodes[0].outbound["tls"]["reality"]["public_key"], "PUBKEY")
