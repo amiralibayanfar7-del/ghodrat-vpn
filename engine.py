@@ -13,8 +13,8 @@ from typing import Callable, Optional
 
 import psutil
 
-from config_builder import PROXY_PORT, build_config
-from net_utils import resolve_hosts, set_system_proxy
+from config_builder import PROXY_PORT, build_config, build_v2ray_config
+from net_utils import is_valid_public_ip, resolve_hosts, resolve_one, set_system_proxy
 from paths import CONFIG_PATH, ENGINE_EXE, LOG_PATH, PID_PATH
 from windscribe_api import ProxyCreds
 
@@ -29,9 +29,10 @@ class EngineError(Exception):
 class ConnectTarget:
     label: str
     hostnames: list
-    creds: ProxyCreds
+    creds: Optional[ProxyCreds] = None
     mode: str = "proxy"
     bypass_iran: bool = True
+    v2ray_outbound: Optional[dict] = None
 
 
 def _log_tail(n: int = 15) -> str:
@@ -99,7 +100,7 @@ class Engine:
         self.stop()
         _kill_own_orphan()
         self.target = target
-        self._hosts = resolve_hosts(target.hostnames)
+        self._hosts = [] if target.v2ray_outbound else resolve_hosts(target.hostnames)
         self._stopping = False
         self._launch()
         if target.mode == "proxy":
@@ -111,15 +112,33 @@ class Engine:
         t = self.target
         assert t is not None
         LOG_PATH.unlink(missing_ok=True)
-        cfg = build_config(
-            self._hosts,
-            t.creds.username,
-            t.creds.password,
-            str(LOG_PATH),
-            app_process_names(),
-            mode=t.mode,
-            bypass_iran=t.bypass_iran,
-        )
+        if t.v2ray_outbound is not None:
+            ob = json.loads(json.dumps(t.v2ray_outbound))
+            srv = str(ob.get("server") or "")
+            if srv and not is_valid_public_ip(srv):
+                resolved = resolve_one(srv)
+                if resolved:
+                    if "tls" in ob and isinstance(ob["tls"], dict) and not ob["tls"].get("server_name"):
+                        ob["tls"]["server_name"] = srv
+                    ob["server"] = resolved
+            cfg = build_v2ray_config(
+                ob,
+                str(LOG_PATH),
+                app_process_names(),
+                mode=t.mode,
+                bypass_iran=t.bypass_iran,
+            )
+        else:
+            assert t.creds is not None
+            cfg = build_config(
+                self._hosts,
+                t.creds.username,
+                t.creds.password,
+                str(LOG_PATH),
+                app_process_names(),
+                mode=t.mode,
+                bypass_iran=t.bypass_iran,
+            )
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         try:
             check = subprocess.run(

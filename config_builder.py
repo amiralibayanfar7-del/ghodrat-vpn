@@ -148,3 +148,95 @@ def build_config(
             "cache_file": {"enabled": True, "path": str(CACHE_DB), "store_fakeip": mode == "tun"},
         },
     }
+
+
+def build_v2ray_config(
+    outbound: dict,
+    log_path: str,
+    app_process_names: list,
+    mode: str = "proxy",
+    bypass_iran: bool = True,
+) -> dict:
+    """Build a sing-box configuration for a VLESS/VMess/Trojan/SS outbound."""
+    if mode not in ("proxy", "tun"):
+        raise ValueError(f"Unsupported mode: {mode}")
+
+    proxy_ob = dict(outbound)
+    proxy_ob["tag"] = PROXY_TAG
+    outbounds = [proxy_ob, {"type": "direct", "tag": "direct"}]
+
+    dns_rules = [
+        {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
+        {"domain_suffix": list(ALWAYS_REAL_DNS), "action": "route", "server": "dns-remote"},
+    ]
+    if bypass_iran:
+        dns_rules.append({"domain_suffix": [".ir"], "action": "route", "server": "dns-local"})
+    if mode == "tun":
+        dns_rules.append({"query_type": ["A"], "action": "route", "server": "dns-fake", "rewrite_ttl": 60})
+
+    rules = [{"action": "sniff"}]
+    if mode == "tun":
+        rules.extend([
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"port": 53, "action": "hijack-dns"},
+        ])
+    rules.append({"inbound": ["probe-in"], "action": "route", "outbound": PROXY_TAG})
+    if app_process_names:
+        rules.append({"process_name": list(app_process_names), "action": "route", "outbound": "direct"})
+    rules.append({"ip_is_private": True, "action": "route", "outbound": "direct"})
+    if bypass_iran:
+        rules.append({"domain_suffix": [".ir"], "action": "route", "outbound": "direct"})
+    if mode == "tun":
+        rules.append({"network": "udp", "action": "reject"})
+
+    inbounds = [
+        {"type": "mixed", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": PROBE_PORT},
+    ]
+    if mode == "tun":
+        inbounds.insert(0, {
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": TUN_NAME,
+            "address": [f"{TUN_V4}/30", f"{TUN_V6}/126"],
+            "mtu": TUN_MTU,
+            "auto_route": True,
+            "strict_route": True,
+            "stack": "mixed",
+        })
+    else:
+        inbounds.insert(0, {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": PROXY_PORT,
+            "set_system_proxy": False,
+        })
+
+    dns_servers = [
+        {"type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": PROXY_TAG},
+        {"type": "local", "tag": "dns-local"},
+    ]
+    if mode == "tun":
+        dns_servers.append({"type": "fakeip", "tag": "dns-fake", "inet4_range": FAKE_IP_RANGE})
+
+    return {
+        "log": {"level": "info", "timestamp": True, "output": log_path},
+        "dns": {
+            "servers": dns_servers,
+            "rules": dns_rules,
+            "final": "dns-remote",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {
+            "rules": rules,
+            "final": PROXY_TAG,
+            "auto_detect_interface": True,
+            "find_process": True,
+            "default_domain_resolver": "dns-remote",
+        },
+        "experimental": {
+            "cache_file": {"enabled": True, "path": str(CACHE_DB), "store_fakeip": mode == "tun"},
+        },
+    }
