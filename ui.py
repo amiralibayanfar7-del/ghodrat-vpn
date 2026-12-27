@@ -1,7 +1,7 @@
-"""Flet UI for Ghodrat VPN (قدرت) v1.1.0:
-- Supports VLESS / VMess / Trojan / Shadowsocks links & subscriptions (works on ADSL without Windscribe!)
-- Supports Windscribe HTTPS proxy accounts
-- Proxy mode (no admin, no TUN conflicts) + TUN mode (MTU 1400) + Iran (.ir) bypass
+"""Flet UI for Ghodrat VPN (قدرت) v2.0.0:
+- Direct Windscribe WireGuard support (bypasses SNI blocks, high speed)
+- Supports WireGuard .conf, VLESS / VMess / Trojan / Shadowsocks links & subscriptions
+- Proxy mode (no admin, no TUN conflicts) + TUN mode + Iran (.ir) bypass
 """
 from __future__ import annotations
 
@@ -20,12 +20,12 @@ import last_location
 from last_location import UserSettings, load_settings, save_settings
 from main import elevate, is_admin
 from net_utils import best_latency_async, intercepted, public_ip_via_tunnel, tcp_ping_async
-from paths import APP_TITLE, DOMAIN_CACHE, ENGINE_EXE, ICON_PATH, LOG_DIR
+from paths import APP_TITLE, DOMAIN_CACHE, ENGINE_EXE, ICON_PATH, LOG_DIR, WG_KEYS_PATH
 from secrets_store import SecretStore, StoredSecrets
 import single_instance
 from tray import TrayIcon
 from v2ray_parser import V2RayNode, fetch_subscription, load_nodes, parse_links, save_nodes
-from windscribe_api import ApiError, NetworkError, ProxyCreds, WindscribeApi
+from windscribe_api import ApiError, NetworkError, ProxyCreds, WindscribeApi, get_or_create_wg_keys
 
 log = logging.getLogger("ui")
 ACTIVE = ("connecting", "connected", "reconnecting")
@@ -64,7 +64,7 @@ TEXTS = {
         "tab_ws": "Windscribe",
         "add_config": "افزودن لینک / اشتراک",
         "ping_configs": "تست پینگ کانفیگ‌ها",
-        "paste_hint": "لینک vless:// ، vmess:// ، trojan:// ، ss:// یا آدرس اشتراک https:// را وارد کنید:",
+        "paste_hint": "لینک vless:// ، vmess:// ، trojan:// ، ss://، اشتراک https:// یا متن فایل WireGuard (.conf) را وارد کنید:",
         "import_btn": "افزودن",
         "cancel": "انصراف",
         "no_configs": "هنوز کانفیگی اضافه نکرده‌اید. روی «افزودن لینک / اشتراک» بزنید.",
@@ -102,7 +102,7 @@ TEXTS = {
         "tab_ws": "Windscribe",
         "add_config": "Add Link / Subscription",
         "ping_configs": "Ping Configs",
-        "paste_hint": "Paste vless://, vmess://, trojan://, ss:// links or subscription https:// URL:",
+        "paste_hint": "Paste vless://, vmess://, trojan://, ss://, subscription URL, or WireGuard .conf:",
         "import_btn": "Import",
         "cancel": "Cancel",
         "no_configs": "No configs yet. Tap 'Add Link / Subscription' to import.",
@@ -339,7 +339,7 @@ class App:
             [
                 ft.Row(
                     [
-                        ft.Text("قدرت v1.1", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
+                        ft.Text("قدرت v2.0", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
                         ft.Container(expand=True),
                         ft.IconButton(ft.Icons.TRANSLATE, tooltip="FA / EN", on_click=self.toggle_lang),
                         ft.IconButton(ft.Icons.PERSON_OUTLINE, tooltip="Profile", on_click=self.show_profile),
@@ -614,7 +614,7 @@ class App:
                 raise ApiError("Sign-in returned no session.")
             creds = self.api.get_server_credentials(sess.session_auth_hash)
             self.store.save(StoredSecrets(sess.username or user, sess.session_auth_hash, creds.username, creds.password))
-            return sess, creds, self.api.get_server_list(sess)
+            return sess, creds, self.api.get_mobile_server_list(sess)
 
         try:
             result = await asyncio.to_thread(work)
@@ -633,7 +633,7 @@ class App:
                 creds = self.api.get_server_credentials(stored.session_auth_hash)
             except ApiError:
                 creds = ProxyCreds(stored.proxy_username, stored.proxy_password)
-            return sess, creds, self.api.get_server_list(sess)
+            return sess, creds, self.api.get_mobile_server_list(sess)
 
         self.retry_btn.visible = False
         if self.nodes:
@@ -690,7 +690,8 @@ class App:
         saved = last_location.load()
         country, dc_id = saved if saved else (None, None)
         known = country in self.usable
-        self.country.value = country if known else next(iter(self.usable))
+        us_default = next((c for c in self.usable if "united states" in c.lower() or c.strip().upper() == "US"), None)
+        self.country.value = country if known else (us_default or next(iter(self.usable)))
         self.country_changed()
         dc = next((d for d in self.usable[self.country.value] if d.id == dc_id), None)
         if known and dc:
@@ -797,7 +798,10 @@ class App:
         async def one(d):
             async with limit:
                 try:
-                    ms = await best_latency_async(d.tunnel_hostnames)
+                    if d.wg_nodes and self.settings.ws_protocol == "wireguard":
+                        ms = await tcp_ping_async(d.wg_nodes[0].endpoint_ip, 443)
+                    else:
+                        ms = await best_latency_async(d.tunnel_hostnames)
                 except Exception:  # noqa: BLE001
                     ms = None
             if scan_id != self.scan_id:
@@ -922,13 +926,29 @@ class App:
         else:
             assert self.selected is not None
             country, dc_id = self.country.value, self.selected.id
-            target = ConnectTarget(
-                label=label,
-                hostnames=self.selected.tunnel_hostnames,
-                creds=self.creds,
-                mode=self.settings.mode,
-                bypass_iran=self.settings.bypass_iran,
-            )
+            if self.settings.ws_protocol == "wireguard" and self.selected.wg_nodes and self.sess:
+                try:
+                    target = await asyncio.to_thread(self._build_ws_wireguard_target, self.selected, label)
+                except Exception as wg_err:  # noqa: BLE001
+                    log.warning("WireGuard init/connect failed, falling back to HTTPS proxy: %s", wg_err)
+                    if not self.selected.tunnel_hostnames or not self.creds:
+                        self.set_state("error", str(wg_err))
+                        return
+                    target = ConnectTarget(
+                        label=label,
+                        hostnames=self.selected.tunnel_hostnames,
+                        creds=self.creds,
+                        mode=self.settings.mode,
+                        bypass_iran=self.settings.bypass_iran,
+                    )
+            else:
+                target = ConnectTarget(
+                    label=label,
+                    hostnames=self.selected.tunnel_hostnames,
+                    creds=self.creds,
+                    mode=self.settings.mode,
+                    bypass_iran=self.settings.bypass_iran,
+                )
 
         try:
             await asyncio.to_thread(self.engine.start, target)
@@ -949,6 +969,39 @@ class App:
                     self.set_state("error", f"{e}\nLogs: {LOG_DIR}")
                 else:
                     self.set_state("error", "sing-box engine is not installed.")
+
+    def _build_ws_wireguard_target(self, dc, label: str) -> ConnectTarget:
+        assert self.sess is not None
+        priv, pub, dev = get_or_create_wg_keys(ENGINE_EXE, WG_KEYS_PATH)
+        init_res = self.api.wg_init(self.sess.session_auth_hash, pub, dev)
+        node = dc.wg_nodes[0]
+        conn_res = self.api.wg_connect(self.sess.session_auth_hash, pub, node.hostname, dev)
+        peer: dict = {
+            "address": node.endpoint_ip,
+            "port": 443,
+            "public_key": node.wg_pubkey,
+            "persistent_keepalive_interval": 25,
+            "allowed_ips": list(init_res.allowed_ips),
+        }
+        if init_res.preshared_key:
+            peer["pre_shared_key"] = init_res.preshared_key
+        local_addrs = [a.strip() for a in conn_res.address.split(",") if a.strip()]
+        v4_only = [a for a in local_addrs if ":" not in a] or local_addrs[:1]
+        return ConnectTarget(
+            label=label,
+            hostnames=[],
+            creds=None,
+            mode=self.settings.mode,
+            bypass_iran=self.settings.bypass_iran,
+            wireguard_endpoint={
+                "type": "wireguard",
+                "tag": "proxy",
+                "address": v4_only,
+                "private_key": priv,
+                "mtu": 1380,
+                "peers": [peer],
+            },
+        )
 
     async def download(self, _e=None) -> None:
         if self.downloading:

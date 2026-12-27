@@ -40,12 +40,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: Ghodrat VPN v1.1.0 (Windows)
+          tag_name: v2.0.0
+          name: Ghodrat VPN v2.0.0 (Windows)
           body: |
-            نسخه **`v1.1.0`** **قدرت (Ghodrat VPN)** با پشتیبانی کامل از:
-            - لینک‌های `VLESS` / `VMess` / `Trojan` / `Shadowsocks` و لینک اشتراک (Subscription)
-            - حالت پروکسی سیستم (بدون ادمین) و حالت TUN (`MTU = 1400`)
-            - عبور مستقیم سایت‌های ایرانی (`.ir`) و DoH-First DNS
+            نسخه **`v2.0.0`** **قدرت (Ghodrat VPN)** با اتصال مستقیم **WireGuard** و سرعت بهینه‌شده برای ADSL:
+            - اتصال مستقیم Windscribe با پروتکل پرسرعت `WireGuard` (بدون گیر افتادن در مسدودسازی SNI)
+            - پیش‌فرض سرور آمریکا با IP ثابت در طول نشست و بدون نشتی DNS / IPv6
+            - پشتیبانی از فایل‌های `.conf` WireGuard، لینک‌های `VLESS` / `VMess` / `Trojan` / `SS` و اشتراک
+            - حالت پروکسی سیستم (بدون ادمین) و حالت TUN (`MTU = 1380` / `1400`) + عبور مستقیم سایت‌های `.ir`
             فایل زیپ را استخراج کنید و `GhodratVPN.exe` را اجرا کنید.
           files: GhodratVPN-windows-amd64.zip
