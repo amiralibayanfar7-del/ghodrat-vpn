@@ -40,13 +40,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.0
-          name: Ghodrat VPN v2.0.0 (Windows)
+          tag_name: v2.0.1
+          name: Ghodrat VPN v2.0.1 (Windows)
           body: |
-            نسخه **`v2.0.0`** **قدرت (Ghodrat VPN)** با اتصال مستقیم **WireGuard** و سرعت بهینه‌شده برای ADSL:
-            - اتصال مستقیم Windscribe با پروتکل پرسرعت `WireGuard` (بدون گیر افتادن در مسدودسازی SNI)
-            - پیش‌فرض سرور آمریکا با IP ثابت در طول نشست و بدون نشتی DNS / IPv6
-            - پشتیبانی از فایل‌های `.conf` WireGuard، لینک‌های `VLESS` / `VMess` / `Trojan` / `SS` و اشتراک
-            - حالت پروکسی سیستم (بدون ادمین) و حالت TUN (`MTU = 1380` / `1400`) + عبور مستقیم سایت‌های `.ir`
+            نسخه اصلاح‌شده **`v2.0.1`** **قدرت (Ghodrat VPN)** برای ویندوز ۶۴ بیتی:
+            - رفع باگ خواندن لیست سرورهای `WireGuard` از `mob-v2` (اتصال واقعی WireGuard به جای پروکسی HTTPS)
+            - انتخاب خودکار سرور آمریکا (`US East` / `US Central` / `US West`) در اولین اجرا
             فایل زیپ را استخراج کنید و `GhodratVPN.exe` را اجرا کنید.
           files: GhodratVPN-windows-amd64.zip
