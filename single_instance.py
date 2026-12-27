@@ -17,7 +17,7 @@ def claim() -> bool:
     global _event
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateEventW.restype = wintypes.HANDLE
-    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, ctypes.LPCWSTR]
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     k32.SetEvent.argtypes = [wintypes.HANDLE]
     _event = k32.CreateEventW(None, False, False, _NAME)
     if ctypes.get_last_error() == _ALREADY_EXISTS:

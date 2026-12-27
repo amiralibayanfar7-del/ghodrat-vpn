@@ -31,7 +31,7 @@ jobs:
       - name: Build Windows portable package
         run: |
           python -c "from PIL import Image, ImageDraw; img=Image.new('RGBA',(64,64),(0,0,0,0)); d=ImageDraw.Draw(img); d.ellipse((4,4,60,60),fill=(16,185,129,255)); d.polygon([(35,14),(20,35),(31,35),(27,50),(44,29),(33,29)],fill=(255,255,255,255)); img.save('favicon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64)])"
-          pyinstaller --noconfirm --onefile --windowed --name GhodratVPN --icon favicon.ico main.py
+          pyinstaller --noconfirm --onefile --windowed --collect-all flet --collect-all flet_desktop --name GhodratVPN --icon favicon.ico main.py
           mkdir GhodratVPN-windows-amd64
           copy dist\GhodratVPN.exe GhodratVPN-windows-amd64\
           xcopy /E /I engine GhodratVPN-windows-amd64\engine
@@ -39,9 +39,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Ghodrat VPN v1.0.0 (Windows)
+          tag_name: v1.0.1
+          name: Ghodrat VPN v1.0.1 (Windows)
           body: |
-            نسخه ویندوز **قدرت (Ghodrat VPN)** شامل فایل اجرایی و موتور `sing-box`.
+            نسخه ویندوز **قدرت (Ghodrat VPN)** با رفع خطای `single_instance` و همراه با موتور `sing-box`.
             فایل زیپ را استخراج کنید و `GhodratVPN.exe` را اجرا کنید.
           files: GhodratVPN-windows-amd64.zip
