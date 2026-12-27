@@ -29,11 +29,14 @@ jobs:
       - name: Download sing-box engine
         run: python fetch_engine.py
       - name: Build Windows portable package
+        shell: pwsh
         run: |
           python -c "from PIL import Image, ImageDraw; img=Image.new('RGBA',(64,64),(0,0,0,0)); d=ImageDraw.Draw(img); d.ellipse((4,4,60,60),fill=(16,185,129,255)); d.polygon([(35,14),(20,35),(31,35),(27,50),(44,29),(33,29)],fill=(255,255,255,255)); img.save('favicon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64)])"
           pyinstaller --noconfirm --onefile --windowed --collect-all flet --collect-all flet_desktop --name GhodratVPN --icon favicon.ico main.py
-          mkdir GhodratVPN-windows-amd64
-          copy dist\GhodratVPN.exe GhodratVPN-windows-amd64\\n          xcopy /E /I engine GhodratVPN-windows-amd64\engine\n          powershell -Command "Compress-Archive -Path 'GhodratVPN-windows-amd64\*' -DestinationPath 'GhodratVPN-windows-amd64.zip' -Force"
+          New-Item -ItemType Directory -Force -Path GhodratVPN-windows-amd64 | Out-Null
+          Copy-Item dist/GhodratVPN.exe GhodratVPN-windows-amd64/
+          Copy-Item -Recurse -Force engine GhodratVPN-windows-amd64/engine
+          Compress-Archive -Path GhodratVPN-windows-amd64/* -DestinationPath GhodratVPN-windows-amd64.zip -Force
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
