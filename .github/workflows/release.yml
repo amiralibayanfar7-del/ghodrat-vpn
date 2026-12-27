@@ -1,0 +1,47 @@
+name: Build and Release Windows
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '**.py'
+      - 'requirements.txt'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Download sing-box engine
+        run: python fetch_engine.py
+      - name: Build Windows portable package
+        run: |
+          python -c "from PIL import Image, ImageDraw; img=Image.new('RGBA',(64,64),(0,0,0,0)); d=ImageDraw.Draw(img); d.ellipse((4,4,60,60),fill=(16,185,129,255)); d.polygon([(35,14),(20,35),(31,35),(27,50),(44,29),(33,29)],fill=(255,255,255,255)); img.save('favicon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64)])"
+          pyinstaller --noconfirm --onefile --windowed --name GhodratVPN --icon favicon.ico main.py
+          mkdir GhodratVPN-windows-amd64
+          copy dist\GhodratVPN.exe GhodratVPN-windows-amd64\
+          xcopy /E /I engine GhodratVPN-windows-amd64\engine
+          powershell -Command "Compress-Archive -Path 'GhodratVPN-windows-amd64\*' -DestinationPath 'GhodratVPN-windows-amd64.zip' -Force"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Ghodrat VPN v1.0.0 (Windows)
+          body: |
+            نسخه ویندوز **قدرت (Ghodrat VPN)** شامل فایل اجرایی و موتور `sing-box`.
+            فایل زیپ را استخراج کنید و `GhodratVPN.exe` را اجرا کنید.
+          files: GhodratVPN-windows-amd64.zip
