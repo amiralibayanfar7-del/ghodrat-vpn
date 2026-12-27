@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 import psutil
 
-from config_builder import PROXY_PORT, build_config, build_v2ray_config
+from config_builder import PROXY_PORT, build_config, build_v2ray_config, build_wireguard_config
 from net_utils import is_valid_public_ip, resolve_hosts, resolve_one, set_system_proxy
 from paths import CONFIG_PATH, ENGINE_EXE, LOG_PATH, PID_PATH
 from windscribe_api import ProxyCreds
@@ -33,6 +33,7 @@ class ConnectTarget:
     mode: str = "proxy"
     bypass_iran: bool = True
     v2ray_outbound: Optional[dict] = None
+    wireguard_endpoint: Optional[dict] = None
 
 
 def _log_tail(n: int = 15) -> str:
@@ -100,7 +101,7 @@ class Engine:
         self.stop()
         _kill_own_orphan()
         self.target = target
-        self._hosts = [] if target.v2ray_outbound else resolve_hosts(target.hostnames)
+        self._hosts = [] if (target.v2ray_outbound or target.wireguard_endpoint) else resolve_hosts(target.hostnames)
         self._stopping = False
         self._launch()
         if target.mode == "proxy":
@@ -112,7 +113,27 @@ class Engine:
         t = self.target
         assert t is not None
         LOG_PATH.unlink(missing_ok=True)
-        if t.v2ray_outbound is not None:
+        wg_ep = t.wireguard_endpoint or (
+            t.v2ray_outbound.get("_wireguard_endpoint")
+            if isinstance(t.v2ray_outbound, dict)
+            else None
+        )
+        if wg_ep is not None:
+            ep = json.loads(json.dumps(wg_ep))
+            for peer in ep.get("peers") or []:
+                addr = str(peer.get("address") or "")
+                if addr and not is_valid_public_ip(addr):
+                    resolved = resolve_one(addr)
+                    if resolved:
+                        peer["address"] = resolved
+            cfg = build_wireguard_config(
+                ep,
+                str(LOG_PATH),
+                app_process_names(),
+                mode=t.mode,
+                bypass_iran=t.bypass_iran,
+            )
+        elif t.v2ray_outbound is not None:
             ob = json.loads(json.dumps(t.v2ray_outbound))
             srv = str(ob.get("server") or "")
             if srv and not is_valid_public_ip(srv):
