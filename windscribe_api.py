@@ -197,7 +197,7 @@ def parse_server_list(data) -> list:
                 if not isinstance(n, dict):
                     continue
                 hn = str(n.get("hostname") or "").strip()
-                pub = str(n.get("wg_pubkey") or "").strip()
+                pub = str(n.get("wg_pubkey") or g.get("wg_pubkey") or "").strip()
                 ip = str(n.get("ip") or "").strip()
                 ip2 = str(n.get("ip2") or "").strip()
                 ip3 = str(n.get("ip3") or "").strip()
@@ -205,6 +205,13 @@ def parse_server_list(data) -> list:
                     wg_nodes.append(WgNode(hn, ip, ip2, ip3, pub, _int(n.get("weight"), 1) or 1))
                 if hn and not any(x.hostname == hn for x in hosts):
                     hosts.append(ProxyHost(hn, _int(n.get("weight"), 1) or 1))
+            if not wg_nodes and g.get("wg_pubkey") and g.get("wg_endpoint"):
+                wg_ep = str(g["wg_endpoint"]).strip()
+                wg_pub = str(g["wg_pubkey"]).strip()
+                ping_ip = str(g.get("ping_ip") or "").strip()
+                wg_nodes.append(WgNode(wg_ep, ping_ip, ping_ip, "", wg_pub, 1))
+                if not any(x.hostname == wg_ep for x in hosts):
+                    hosts.append(ProxyHost(wg_ep, 1))
             if not hosts and not wg_nodes:
                 continue
             dcs.append(
