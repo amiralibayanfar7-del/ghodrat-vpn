@@ -12,9 +12,10 @@ os.environ["GHODRAT_DATA_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import windscribe_api as w  # noqa: E402
-from config_builder import PROXY_PORT, TUN_MTU, TUN_NAME, ResolvedHost, build_config, parent_domain  # noqa: E402
+from config_builder import PROXY_PORT, TUN_MTU, TUN_NAME, ResolvedHost, build_config, build_v2ray_config, parent_domain  # noqa: E402
 from last_location import UserSettings, load_settings, save_settings  # noqa: E402
 from net_utils import is_valid_public_ip, resolve_one  # noqa: E402
+from v2ray_parser import parse_links  # noqa: E402
 
 
 class FakeResp:
@@ -155,6 +156,34 @@ class SettingsTests(unittest.TestCase):
         save_settings(s)
         loaded = load_settings()
         self.assertEqual(loaded, s)
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_claim_does_not_raise(self):
+        if os.name == "nt":
+            import single_instance
+            self.assertIsInstance(single_instance.claim(), bool)
+
+
+class V2RayParserTests(unittest.TestCase):
+    def test_parse_vless_reality_trojan_and_vmess(self):
+        vmess_payload = base64.b64encode(
+            json.dumps({"v": "2", "ps": "DE-VMess", "add": "1.2.3.4", "port": "443", "id": "11111111-1111-1111-1111-111111111111", "net": "ws", "host": "cdn.example.com", "path": "/ws", "tls": "tls"}).encode()
+        ).decode()
+        text = "\n".join([\n            "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#RealityNode",
+            f"vmess://{vmess_payload}",
+            "trojan://secretpass@9.10.11.12:443?sni=trojan.example.com#TrojanNode",
+        ])
+        nodes = parse_links(text)
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual(nodes[0].name, "RealityNode")
+        self.assertEqual(nodes[0].outbound["tls"]["reality"]["public_key"], "PUBKEY")
+        self.assertEqual(nodes[1].name, "DE-VMess")
+        self.assertEqual(nodes[1].outbound["transport"]["type"], "ws")
+        self.assertEqual(nodes[2].protocol, "trojan")
+        cfg = build_v2ray_config(nodes[0].outbound, "log.txt", ["python.exe"], mode="proxy", bypass_iran=True)
+        self.assertEqual(cfg["outbounds"][0]["type"], "vless")
+        self.assertEqual(cfg["inbounds"][0]["listen_port"], PROXY_PORT)
 
 
 if __name__ == "__main__":

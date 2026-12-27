@@ -213,3 +213,21 @@ async def _handshake_ms(host: str, port: int = 443, samples: int = 2) -> Optiona
 async def best_latency_async(hostnames: list) -> Optional[int]:
     vals = await asyncio.gather(*(_handshake_ms(h) for h in hostnames[:2]))
     return min((v for v in vals if v is not None), default=None)
+
+
+async def tcp_ping_async(host: str, port: int = 443, timeout: float = 3.0) -> Optional[int]:
+    """TCP connect latency in ms for V2Ray/sing-box nodes (resolves via DoH if needed)."""
+    ip = host if is_valid_public_ip(host) else await asyncio.to_thread(resolve_one, host)
+    if not ip:
+        return None
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    try:
+        t0 = time.perf_counter()
+        await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), timeout)
+        return max(1, round((time.perf_counter() - t0) * 1000))
+    except (OSError, asyncio.TimeoutError):
+        return None
+    finally:
+        sock.close()
