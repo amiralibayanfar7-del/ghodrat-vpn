@@ -13,6 +13,7 @@ from typing import Callable, Optional
 
 import psutil
 
+from amnezia_relay import AmneziaRelay
 from config_builder import PROXY_PORT, build_config, build_v2ray_config, build_wireguard_config
 from net_utils import is_valid_public_ip, resolve_hosts, resolve_one, set_system_proxy
 from paths import CONFIG_PATH, ENGINE_EXE, LOG_PATH, PID_PATH
@@ -84,6 +85,7 @@ class Engine:
         self.on_event = on_event
         self.target: Optional[ConnectTarget] = None
         self._hosts: list = []
+        self._relays: list[AmneziaRelay] = []
         self._stopping = False
         self._gen = 0
 
@@ -119,13 +121,21 @@ class Engine:
             else None
         )
         if wg_ep is not None:
+            self._stop_relays()
             ep = json.loads(json.dumps(wg_ep))
+            use_amnezia = bool(ep.pop("_amnezia_junk", False))
             for peer in ep.get("peers") or []:
                 addr = str(peer.get("address") or "")
                 if addr and not is_valid_public_ip(addr):
                     resolved = resolve_one(addr)
                     if resolved:
                         peer["address"] = resolved
+                if use_amnezia and peer.get("address") and peer.get("port"):
+                    relay = AmneziaRelay(str(peer["address"]), int(peer["port"]))
+                    r_ip, r_port = relay.start()
+                    self._relays.append(relay)
+                    peer["address"] = r_ip
+                    peer["port"] = r_port
             cfg = build_wireguard_config(
                 ep,
                 str(LOG_PATH),
@@ -217,7 +227,13 @@ class Engine:
                 self._emit("lost", last)
                 return
 
+    def _stop_relays(self) -> None:
+        for relay in self._relays:
+            relay.stop()
+        self._relays.clear()
+
     def _kill(self) -> None:
+        self._stop_relays()
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
