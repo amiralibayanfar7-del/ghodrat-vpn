@@ -1,7 +1,8 @@
-"""Flet UI for Ghodrat VPN (قدرت) v2.0.0:
-- Direct Windscribe WireGuard support (bypasses SNI blocks, high speed)
-- Supports WireGuard .conf, VLESS / VMess / Trojan / Shadowsocks links & subscriptions
-- Proxy mode (no admin, no TUN conflicts) + TUN mode + Iran (.ir) bypass
+"""Flet UI for Ghodrat VPN (قدرت) v2.0.2:
+- Supports VLESS / VMess / Trojan / Shadowsocks links & subscriptions (works on ADSL without Windscribe!)
+- Real end-to-end tunnel probing & automatic fallback to working V2Ray nodes
+- Supports Windscribe WireGuard & HTTPS proxy accounts
+- Proxy mode (no admin, no TUN conflicts) + TUN mode (MTU 1400) + Iran (.ir) bypass
 """
 from __future__ import annotations
 
@@ -12,121 +13,25 @@ import queue
 import flet as ft
 import psutil
 
-from captcha import show_captcha
 from config_builder import TUN_NAME
 from engine import ConnectTarget, Engine, reset_network
 from fetch_engine import VERSION, download_engine
-import last_location
 from last_location import UserSettings, load_settings, save_settings
 from main import elevate, is_admin
-from net_utils import best_latency_async, intercepted, public_ip_via_tunnel, tcp_ping_async
-from paths import APP_TITLE, DOMAIN_CACHE, ENGINE_EXE, ICON_PATH, LOG_DIR, WG_KEYS_PATH
-from secrets_store import SecretStore, StoredSecrets
+from net_utils import probe_v2ray_nodes, public_ip_via_tunnel, tcp_ping_async
+from paths import APP_TITLE, DOMAIN_CACHE, ENGINE_EXE, ICON_PATH, LOG_DIR
+from secrets_store import SecretStore
 import single_instance
 from tray import TrayIcon
+from ui_texts import ACTIVE, STATE_COLORS, TEXTS, fmt_speed
+from ui_ws import WsMixin
 from v2ray_parser import V2RayNode, fetch_subscription, load_nodes, parse_links, save_nodes
-from windscribe_api import ApiError, NetworkError, ProxyCreds, WindscribeApi, get_or_create_wg_keys
+from windscribe_api import WindscribeApi
 
 log = logging.getLogger("ui")
-ACTIVE = ("connecting", "connected", "reconnecting")
-
-TEXTS = {
-    "fa": {
-        "subtitle": "ورود با اکانت Windscribe یا استفاده مستقیم از کانفیگ V2Ray",
-        "username": "نام کاربری",
-        "password": "رمز عبور (ذخیره نمی‌شود)",
-        "2fa": "کد تایید دو مرحله‌ای (اختیاری)",
-        "sign_in": "ورود به Windscribe",
-        "use_v2ray": "ورود با لینک کانفیگ (VLESS / VMess / Trojan)",
-        "signing_in": "در حال ورود…",
-        "retry_saved": "تلاش مجدد با ورود ذخیره‌شده",
-        "connect": "اتصال",
-        "disconnect": "قطع اتصال",
-        "switch": "تغییر سرور",
-        "country": "کشور",
-        "best_servers": "بهترین سرورها",
-        "auto_best": "بهترین سرور خودکار",
-        "scan_all": "بررسی همه سرورها",
-        "mode_proxy": "پروکسی سیستم (سریع، بدون تداخل)",
-        "mode_tun": "تونل کامل (TUN - نیازمند ادمین)",
-        "bypass_iran": "عبور مستقیم سایت‌های ایرانی (.ir)",
-        "idle": "متصل نیست",
-        "connecting": "در حال اتصال…",
-        "connected": "متصل و ایمن",
-        "reconnecting": "در حال اتصال مجدد…",
-        "error": "خطا در اتصال",
-        "no_reply": "پاسخ نداد",
-        "captcha_title": "قطعه را در جای خالی بکشید",
-        "admin_needed": "حالت TUN نیاز به دسترسی ادمین دارد. برنامه با دسترسی ادمین باز شود؟",
-        "footer_proxy": "حالت پروکسی فعال است: بدون نیاز به ادمین و بدون تداخل با سایر VPNها.",
-        "footer_tun": "حالت TUN فعال است: ترافیک TCP کل سیستم از تونل عبور می‌کند.",
-        "tab_configs": "کانفیگ‌های من (V2Ray)",
-        "tab_ws": "Windscribe",
-        "add_config": "افزودن لینک / اشتراک",
-        "ping_configs": "تست پینگ کانفیگ‌ها",
-        "paste_hint": "لینک vless:// ، vmess:// ، trojan:// ، ss://، اشتراک https:// یا متن فایل WireGuard (.conf) را وارد کنید:",
-        "import_btn": "افزودن",
-        "cancel": "انصراف",
-        "no_configs": "هنوز کانفیگی اضافه نکرده‌اید. روی «افزودن لینک / اشتراک» بزنید.",
-    },
-    "en": {
-        "subtitle": "Sign in with Windscribe or use V2Ray configs directly",
-        "username": "Username",
-        "password": "Password (never saved)",
-        "2fa": "2FA code (if enabled)",
-        "sign_in": "Sign in to Windscribe",
-        "use_v2ray": "Use V2Ray Configs (VLESS / VMess / Trojan)",
-        "signing_in": "Signing in…",
-        "retry_saved": "Try saved sign-in again",
-        "connect": "Connect",
-        "disconnect": "Disconnect",
-        "switch": "Switch server",
-        "country": "Country",
-        "best_servers": "Best servers",
-        "auto_best": "Auto-pick fastest",
-        "scan_all": "Check all servers",
-        "mode_proxy": "System Proxy (fast, no conflicts)",
-        "mode_tun": "Full Tunnel (TUN - requires Admin)",
-        "bypass_iran": "Bypass Iranian sites (.ir) & LAN",
-        "idle": "Not connected",
-        "connecting": "Connecting…",
-        "connected": "Protected",
-        "reconnecting": "Reconnecting…",
-        "error": "Couldn’t connect",
-        "no_reply": "no reply",
-        "captcha_title": "Slide the piece into place",
-        "admin_needed": "TUN mode requires Administrator rights. Relaunch as Admin?",
-        "footer_proxy": "Proxy mode: no admin required and no TUN adapter conflicts.",
-        "footer_tun": "TUN mode: all system TCP traffic is routed through the tunnel.",
-        "tab_configs": "My Configs (V2Ray)",
-        "tab_ws": "Windscribe",
-        "add_config": "Add Link / Subscription",
-        "ping_configs": "Ping Configs",
-        "paste_hint": "Paste vless://, vmess://, trojan://, ss://, subscription URL, or WireGuard .conf:",
-        "import_btn": "Import",
-        "cancel": "Cancel",
-        "no_configs": "No configs yet. Tap 'Add Link / Subscription' to import.",
-    },
-}
-
-STATE_COLORS = {
-    "idle": ft.Colors.OUTLINE,
-    "connecting": ft.Colors.AMBER,
-    "connected": ft.Colors.GREEN,
-    "reconnecting": ft.Colors.AMBER,
-    "error": ft.Colors.RED,
-}
 
 
-def fmt_speed(bps: float) -> str:
-    for unit in ("B/s", "KB/s", "MB/s"):
-        if bps < 1024:
-            return f"{bps:.0f} {unit}"
-        bps /= 1024
-    return f"{bps:.1f} GB/s"
-
-
-class App:
+class App(WsMixin):
     def __init__(self, page: ft.Page) -> None:
         self.page = page
         self.settings: UserSettings = load_settings()
@@ -268,6 +173,7 @@ class App:
             self.t("tab_ws"), expand=True, on_click=lambda _e: self.switch_source("windscribe")
         )
 
+        # V2Ray panel
         self.add_cfg_btn = ft.OutlinedButton(
             self.t("add_config"), icon=ft.Icons.ADD, expand=True, on_click=self.open_import_dialog
         )
@@ -282,6 +188,7 @@ class App:
             visible=False,
         )
 
+        # Windscribe panel
         self.country = ft.Dropdown(
             label=self.t("country"),
             width=390,
@@ -339,7 +246,7 @@ class App:
             [
                 ft.Row(
                     [
-                        ft.Text("قدرت v2.0", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
+                        ft.Text("قدرت v2.0.2", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
                         ft.Container(expand=True),
                         ft.IconButton(ft.Icons.TRANSLATE, tooltip="FA / EN", on_click=self.toggle_lang),
                         ft.IconButton(ft.Icons.PERSON_OUTLINE, tooltip="Profile", on_click=self.show_profile),
@@ -520,15 +427,29 @@ class App:
     async def ping_all_nodes(self, _e=None) -> None:
         if not self.nodes:
             return
-        self.node_pings = {}
-        for n in self.nodes:
-            ms = await tcp_ping_async(n.server, n.port)
-            self.node_pings[n.id] = ms
-        self.nodes.sort(key=lambda n: self.node_pings.get(n.id) or float("inf"))
-        if self.nodes and self.node_pings.get(self.nodes[0].id):
-            self.selected_node = self.nodes[0]
-        save_nodes(self.nodes)
-        self.render_nodes()
+        self.ping_cfg_btn.disabled = True
+        self.info.value = "در حال تست واقعی تونل‌ها…" if self.settings.language == "fa" else "Testing real tunnel latency…"
+        self.page.update()
+        try:
+            if ENGINE_EXE.is_file():
+                self.node_pings = await asyncio.to_thread(probe_v2ray_nodes, self.nodes, ENGINE_EXE)
+            else:
+                self.node_pings = {}
+                for n in self.nodes:
+                    self.node_pings[n.id] = await tcp_ping_async(n.server, n.port)
+            self.nodes.sort(key=lambda n: self.node_pings.get(n.id) or float("inf"))
+            working = [n for n in self.nodes if self.node_pings.get(n.id)]
+            if working:
+                self.selected_node = working[0]
+            save_nodes(self.nodes)
+            self.info.value = (
+                f"{len(working)} / {len(self.nodes)} سالم"
+                if self.settings.language == "fa"
+                else f"{len(working)} / {len(self.nodes)} working"
+            )
+        finally:
+            self.ping_cfg_btn.disabled = False
+            self.render_nodes()
 
     def toggle_lang(self, _e=None) -> None:
         self.settings.language = "en" if self.settings.language == "fa" else "fa"
@@ -577,306 +498,6 @@ class App:
         for c in (self.busy, self.login, self.main, self.ranking, self.profile):
             c.visible = c is which
         self.page.update()
-
-    def login_error(self, text: str) -> None:
-        self.in_btn.disabled, self.in_btn.content = False, self.t("sign_in")
-        self.in_err.value = text
-        self.screen(self.login)
-
-    async def sign_in(self, _e=None) -> None:
-        user, pw = (self.in_user.value or "").strip(), self.in_pass.value or ""
-        if self.in_btn.disabled:
-            return
-        if not user or not pw:
-            return self.login_error("Enter username and password.")
-        code = (self.in_2fa.value or "").strip() or None
-        self.in_btn.disabled, self.in_btn.content, self.in_err.value = True, self.t("signing_in"), ""
-        self.page.update()
-        try:
-            tok = await asyncio.to_thread(self.api.request_auth_token, user, pw)
-        except Exception as e:  # noqa: BLE001
-            log.exception("Sign-in failed")
-            return self.login_error(str(e))
-        if not tok.captcha:
-            return await self.finish(user, pw, tok.token, None, None, None, code)
-        show_captcha(
-            self.page,
-            tok.captcha,
-            lambda sol, xs, ys: self.page.run_task(self.finish, user, pw, tok.token, sol, xs, ys, code),
-            lambda: self.login_error("Sign-in cancelled."),
-            title=self.t("captcha_title"),
-        )
-
-    async def finish(self, user, pw, token, solution, xs, ys, code) -> None:
-        def work():
-            sess = self.api.create_session(user, pw, token, solution, xs, ys, code)
-            if not sess.session_auth_hash:
-                raise ApiError("Sign-in returned no session.")
-            creds = self.api.get_server_credentials(sess.session_auth_hash)
-            self.store.save(StoredSecrets(sess.username or user, sess.session_auth_hash, creds.username, creds.password))
-            return sess, creds, self.api.get_mobile_server_list(sess)
-
-        try:
-            result = await asyncio.to_thread(work)
-        except Exception as e:  # noqa: BLE001
-            log.exception("Sign-in failed")
-            return self.login_error(str(e))
-        self.signed_in(*result)
-
-    async def restore(self, _e=None) -> None:
-        def work():
-            stored = self.store.load()
-            if not stored:
-                return None
-            sess = self.api.get_session(stored.session_auth_hash)
-            try:
-                creds = self.api.get_server_credentials(stored.session_auth_hash)
-            except ApiError:
-                creds = ProxyCreds(stored.proxy_username, stored.proxy_password)
-            return sess, creds, self.api.get_mobile_server_list(sess)
-
-        self.retry_btn.visible = False
-        if self.nodes:
-            self.switch_source("v2ray")
-            self.screen(self.main)
-            return
-        self.screen(self.busy)
-        for delay in (3, 5, None):
-            try:
-                result = await asyncio.to_thread(work)
-                break
-            except NetworkError as e:
-                log.warning("Could not restore session: %s", e)
-                if delay is None:
-                    self.retry_btn.visible = True
-                    return self.login_error("Can’t reach Windscribe. You can still use V2Ray configs.")
-                await asyncio.sleep(delay)
-            except Exception as e:  # noqa: BLE001
-                log.exception("Could not restore session")
-                self.retry_btn.visible = True
-                return self.login_error(f"Could not restore your session: {e}")
-        if result:
-            self.signed_in(*result)
-        else:
-            self.screen(self.login)
-
-    def signed_in(self, sess, creds, locations) -> None:
-        self.sess, self.creds = sess, creds
-        self.in_btn.disabled, self.in_btn.content, self.in_pass.value = False, self.t("sign_in"), ""
-        self.usable = {}
-        for loc in locations:
-            dcs = [d for d in loc.datacenters if sess.is_premium or not d.pro_only]
-            if dcs and (sess.is_premium or not loc.premium_only):
-                self.usable[loc.name] = dcs
-        data = (
-            "unlimited data"
-            if sess.unlimited
-            else f"{sess.traffic_used / 1e9:.2f} of {sess.traffic_max / 1e9:.0f} GB"
-        )
-        self.profile_name.value = sess.username
-        self.profile_plan.value = "Pro" if sess.is_premium else "Free"
-        self.profile_data.value = data[0].upper() + data[1:]
-        self.country.options = [ft.DropdownOption(key=n, text=n) for n in self.usable]
-        self.pings = {}
-        self.switch_source("windscribe")
-        self.screen(self.main)
-        if self.usable:
-            self.select_last_location()
-            self.start_scan()
-        else:
-            self.set_state("error", "No servers available for this account.")
-
-    def select_last_location(self) -> None:
-        saved = last_location.load()
-        country, dc_id = saved if saved else (None, None)
-        known = country in self.usable
-        us_default = next((c for c in self.usable if "united states" in c.lower() or c.strip().upper() == "US"), None)
-        self.country.value = country if known else (us_default or next(iter(self.usable)))
-        self.country_changed()
-        dc = next((d for d in self.usable[self.country.value] if d.id == dc_id), None)
-        if known and dc:
-            self.picked = True
-            self.select(dc)
-
-    def show_profile(self, _e=None) -> None:
-        self.screen(self.profile)
-
-    async def sign_out(self, _e=None) -> None:
-        sess, self.sess = self.sess, None
-        self.attempt += 1
-        self.stop_scan()
-        self.set_state("idle")
-        self.screen(self.login)
-        self.store.clear()
-        try:
-            await asyncio.to_thread(self.engine.stop)
-            if sess:
-                await asyncio.to_thread(self.api.delete_session, sess.session_auth_hash)
-        except Exception:  # noqa: BLE001
-            log.exception("Sign-out cleanup failed")
-
-    def country_changed(self, _e=None) -> None:
-        dcs = self.usable.get(self.country.value, [])
-        self.rows, self.ping_texts = {}, {}
-        for d in dcs:
-            self.ping_texts[d.id] = ft.Text(self.ping_label(d.id), size=12)
-            self.rows[d.id] = ft.Container(
-                ft.Row([ft.Text(d.display_name, expand=True), self.ping_texts[d.id]]),
-                data=d,
-                padding=12,
-                border_radius=12,
-                ink=True,
-                on_click=self.pick,
-            )
-        self.picked, self.selected = False, None
-        self.sort_cities()
-        self.select(self.selected or (dcs[0] if dcs else None))
-
-    def sort_cities(self) -> None:
-        dcs = sorted(self.usable.get(self.country.value, []), key=lambda d: self.pings.get(d.id) or float("inf"))
-        self.cities.controls = [self.rows[d.id] for d in dcs if d.id in self.rows]
-        if dcs and self.pings.get(dcs[0].id) and not self.picked and self.state not in ACTIVE:
-            self.select(dcs[0])
-
-    def pick(self, e) -> None:
-        self.picked = True
-        self.select(e.control.data)
-
-    def select(self, dc) -> None:
-        self.selected = dc
-        for i, row in self.rows.items():
-            row.bgcolor = ft.Colors.PRIMARY_CONTAINER if dc and i == dc.id else ft.Colors.SURFACE_CONTAINER
-        self.refresh_button()
-        self.page.update()
-
-    def auto_pick_fastest(self, _e=None) -> None:
-        found = [
-            (self.pings[d.id], country, d)
-            for country, dcs in self.usable.items()
-            for d in dcs
-            if self.pings.get(d.id)
-        ]
-        if not found:
-            self.info.value = "Still scanning servers… wait a moment."
-            self.page.update()
-            return
-        ms, country, dc = min(found, key=lambda item: item[0])
-        self.country.value = country
-        self.country_changed()
-        self.picked = True
-        self.select(dc)
-        self.info.value = f"{country}, {dc.display_name} ({ms} ms)"
-        self.page.update()
-
-    def ping_label(self, dc_id) -> str:
-        if dc_id not in self.pings:
-            return ""
-        ms = self.pings[dc_id]
-        return f"{ms} ms" if ms else self.t("no_reply")
-
-    def start_scan(self, _e=None) -> None:
-        if self.state in ACTIVE:
-            return
-        self.stop_scan()
-        self.scanning, self.scanned, self.pings = True, 0, {}
-        intercepted.clear()
-        for text in self.ping_texts.values():
-            text.value = ""
-        self.scan_task = self.page.run_task(self.scan, self.scan_id)
-        self.render_ranking()
-
-    def stop_scan(self) -> None:
-        self.scan_id += 1
-        self.scanning = False
-        if self.scan_task and not self.scan_task.done():
-            self.scan_task.cancel()
-
-    async def scan(self, scan_id: int) -> None:
-        dcs = [d for group in self.usable.values() for d in group]
-        limit = asyncio.Semaphore(8)
-
-        async def one(d):
-            async with limit:
-                try:
-                    if d.wg_nodes and self.settings.ws_protocol == "wireguard":
-                        ms = await tcp_ping_async(d.wg_nodes[0].endpoint_ip, 443)
-                    else:
-                        ms = await best_latency_async(d.tunnel_hostnames)
-                except Exception:  # noqa: BLE001
-                    ms = None
-            if scan_id != self.scan_id:
-                return
-            self.pings[d.id] = ms
-            self.scanned += 1
-            if d.id in self.ping_texts:
-                self.ping_texts[d.id].value = self.ping_label(d.id)
-
-        work = asyncio.gather(*(one(d) for d in dcs))
-        work.add_done_callback(lambda f: f.cancelled() or f.exception())
-        try:
-            while not work.done():
-                await asyncio.wait([work], timeout=0.5)
-                if scan_id == self.scan_id:
-                    self.scanning = not work.done()
-                    self.sort_cities()
-                    self.render_ranking()
-        finally:
-            work.cancel()
-
-    def render_ranking(self) -> None:
-        found = [
-            (self.pings[d.id], country, d)
-            for country, dcs in self.usable.items()
-            for d in dcs
-            if self.pings.get(d.id)
-        ]
-        found.sort(key=lambda item: item[0])
-        rows = [
-            self.ranked_row(f"{n}. {country}, {d.display_name}", f"{ms} ms", (country, d))
-            for n, (ms, country, d) in enumerate(found, 1)
-        ]
-        rows += [
-            self.ranked_row(f"{country}, {d.display_name}", self.t("no_reply"), (country, d))
-            for country, dcs in self.usable.items()
-            for d in dcs
-            if d.id in self.pings and not self.pings[d.id]
-        ]
-        self.ranked.controls = rows
-        total = sum(len(dcs) for dcs in self.usable.values())
-        active = self.state in ACTIVE
-        if active:
-            self.scan_text.value = "Disconnect to check servers."
-        elif self.scanning:
-            self.scan_text.value = f"Checking servers: {self.scanned} / {total}"
-        else:
-            self.scan_text.value = f"{len(found)} / {total} servers replied."
-        self.scan_bar.visible = self.scanning
-        self.scan_bar.value = self.scanned / total if total else 0
-        self.scan_btn.disabled = self.scanning or active
-        self.page.update()
-
-    def ranked_row(self, name: str, ping: str, target) -> ft.Container:
-        return ft.Container(
-            ft.Row([ft.Text(name, expand=True), ft.Text(ping, size=12)]),
-            data=target,
-            padding=12,
-            border_radius=12,
-            ink=True,
-            on_click=self.pick_ranked,
-            bgcolor=ft.Colors.SURFACE_CONTAINER,
-        )
-
-    def show_ranking(self, _e=None) -> None:
-        self.screen(self.ranking)
-        self.render_ranking()
-
-    def pick_ranked(self, e) -> None:
-        country, dc = e.control.data
-        self.country.value = country
-        self.country_changed()
-        self.picked = True
-        self.select(dc)
-        self.screen(self.main)
 
     def label(self) -> str:
         if self.source_mode == "v2ray" and self.selected_node:
@@ -965,43 +586,54 @@ class App:
             log.exception("Connection failed")
             if mine == self.attempt:
                 await asyncio.to_thread(self.engine.stop)
+                if self.source_mode == "v2ray" and ENGINE_EXE.is_file() and len(self.nodes) > 1 and self.selected_node:
+                    failed_id = self.selected_node.id
+                    self.node_pings[failed_id] = None
+                    candidates = [n for n in self.nodes if n.id != failed_id]
+                    self.set_state(
+                        "connecting",
+                        "نود فعلی پاسخ نداد؛ جستجوی نود سالم…"
+                        if self.settings.language == "fa"
+                        else "Node failed; finding working node…",
+                    )
+                    probe_res = await asyncio.to_thread(probe_v2ray_nodes, candidates, ENGINE_EXE)
+                    if mine != self.attempt:
+                        return
+                    self.node_pings.update(probe_res)
+                    self.nodes.sort(key=lambda n: self.node_pings.get(n.id) or float("inf"))
+                    working = [n for n in self.nodes if self.node_pings.get(n.id)]
+                    if working:
+                        self.selected_node = working[0]
+                        save_nodes(self.nodes)
+                        self.render_nodes()
+                        label = self.label()
+                        self.active = label
+                        self.set_state("connecting", label)
+                        fb_target = ConnectTarget(
+                            label=label,
+                            hostnames=[],
+                            creds=None,
+                            mode=self.settings.mode,
+                            bypass_iran=self.settings.bypass_iran,
+                            v2ray_outbound=self.selected_node.outbound,
+                        )
+                        try:
+                            await asyncio.to_thread(self.engine.start, fb_target)
+                            if mine != self.attempt:
+                                await asyncio.to_thread(self.engine.stop)
+                                return
+                            ip = await asyncio.to_thread(public_ip_via_tunnel)
+                            if mine == self.attempt:
+                                self.set_state("connected", f"{label}\nIP: {ip}")
+                            return
+                        except Exception as fb_err:  # noqa: BLE001
+                            log.exception("Fallback V2Ray connection failed")
+                            await asyncio.to_thread(self.engine.stop)
+                            e = fb_err
                 if ENGINE_EXE.is_file():
                     self.set_state("error", f"{e}\nLogs: {LOG_DIR}")
                 else:
                     self.set_state("error", "sing-box engine is not installed.")
-
-    def _build_ws_wireguard_target(self, dc, label: str) -> ConnectTarget:
-        assert self.sess is not None
-        priv, pub, dev = get_or_create_wg_keys(ENGINE_EXE, WG_KEYS_PATH)
-        init_res = self.api.wg_init(self.sess.session_auth_hash, pub, dev)
-        node = dc.wg_nodes[0]
-        conn_res = self.api.wg_connect(self.sess.session_auth_hash, pub, node.hostname, dev)
-        peer: dict = {
-            "address": node.endpoint_ip,
-            "port": 443,
-            "public_key": node.wg_pubkey,
-            "persistent_keepalive_interval": 25,
-            "allowed_ips": list(init_res.allowed_ips),
-        }
-        if init_res.preshared_key:
-            peer["pre_shared_key"] = init_res.preshared_key
-        local_addrs = [a.strip() for a in conn_res.address.split(",") if a.strip()]
-        v4_only = [a for a in local_addrs if ":" not in a] or local_addrs[:1]
-        return ConnectTarget(
-            label=label,
-            hostnames=[],
-            creds=None,
-            mode=self.settings.mode,
-            bypass_iran=self.settings.bypass_iran,
-            wireguard_endpoint={
-                "type": "wireguard",
-                "tag": "proxy",
-                "address": v4_only,
-                "private_key": priv,
-                "mtu": 1380,
-                "peers": [peer],
-            },
-        )
 
     async def download(self, _e=None) -> None:
         if self.downloading:
