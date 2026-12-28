@@ -273,7 +273,7 @@ Endpoint = 198.44.142.51:443
         ports = net_utils._free_ports(3)
         self.assertEqual(len(ports), 3)
         self.assertEqual(len(set(ports)), 3)
-        nodes = parse_links("vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd&fp=chrome#R1")
+        nodes = parse_links("vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd#R1")
         self.assertEqual(net_utils.probe_v2ray_nodes(nodes, Path("nonexistent_sing_box.exe")), {})
 
     def test_render_nature_background(self):

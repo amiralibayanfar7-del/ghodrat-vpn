@@ -157,7 +157,6 @@ def set_system_proxy(enable: bool, port: int = PROXY_PORT, bypass_iran: bool = T
     if os.name != "nt":
         return
     import winreg
-
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _REG_PATH, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
         if enable:
             if _prev_proxy is None:
@@ -308,8 +307,18 @@ def probe_v2ray_nodes(nodes: list, engine_exe: Path, timeout: float = 5.0) -> di
     )
     results: dict[str, Optional[int]] = {n.id: None for n in nodes}
     try:
-        time.sleep(0.45)
-        if proc.poll() is not None:
+        deadline = time.perf_counter() + 3.0
+        ready = False
+        while time.perf_counter() < deadline:
+            if proc.poll() is not None:
+                return results
+            try:
+                with socket.create_connection(("127.0.0.1", ports[0]), timeout=0.15):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        if not ready:
             return results
 
         def _check(idx_node: tuple[int, object]) -> tuple[str, Optional[int]]:

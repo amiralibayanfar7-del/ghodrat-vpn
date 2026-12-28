@@ -11,7 +11,7 @@ from engine import ConnectTarget
 import last_location
 from net_utils import best_latency_async, intercepted, tcp_ping_async
 from paths import ENGINE_EXE, WG_KEYS_PATH
-from secrets_store import StoredSecrets
+from secrets_store import SecretStore
 from ui_texts import ACTIVE
 from windscribe_api import ApiError, NetworkError, ProxyCreds, get_or_create_wg_keys
 
@@ -56,6 +56,8 @@ class WsMixin:
             if not sess.session_auth_hash:
                 raise ApiError("Sign-in returned no session.")
             creds = self.api.get_server_credentials(sess.session_auth_hash)
+            self.store.save(SecretStore.record_type(sess.username or user, sess.session_auth_hash, creds.username, creds.password)) if False else None
+            from secrets_store import StoredSecrets
             self.store.save(StoredSecrets(sess.username or user, sess.session_auth_hash, creds.username, creds.password))
             return sess, creds, self.api.get_mobile_server_list(sess)
 
