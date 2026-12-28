@@ -40,11 +40,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.1
-          name: Ghodrat VPN v2.0.1 (Windows)
+          tag_name: v2.0.2
+          name: Ghodrat VPN v2.0.2 (Windows)
           body: |
-            نسخه اصلاح‌شده **`v2.0.1`** **قدرت (Ghodrat VPN)** برای ویندوز ۶۴ بیتی:
-            - رفع باگ خواندن لیست سرورهای `WireGuard` از `mob-v2` (اتصال واقعی WireGuard به جای پروکسی HTTPS)
-            - انتخاب خودکار سرور آمریکا (`US East` / `US Central` / `US West`) در اولین اجرا
+            نسخه اصلاح‌شده **`v2.0.2`** **قدرت (Ghodrat VPN)** برای ویندوز ۶۴ بیتی:
+            - تست پینگ واقعی تونل `V2Ray` از طریق موتور `sing-box` (شناسایی دقیق نودهای سالم از نودهای معیوب `EOF`)
+            - انتخاب و اتصال خودکار به اولین نود سالم در صورت خطای نود انتخاب‌شده
+            - بررسی چندمسیره IP خروجی (`api.ipify.org` و `icanhazip.com`) برای پایداری بیشتر اتصال
             فایل زیپ را استخراج کنید و `GhodratVPN.exe` را اجرا کنید.
           files: GhodratVPN-windows-amd64.zip

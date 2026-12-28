@@ -13,6 +13,8 @@ import json
 import os
 import socket
 import ssl
+import subprocess
+import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +44,7 @@ def is_valid_public_ip(ip_str: str) -> bool:
         return False
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
         return False
+    # Explicitly reject CGNAT 100.64.0.0/10
     if ip in ipaddress.ip_network("100.64.0.0/10"):
         return False
     return True
@@ -113,13 +116,24 @@ def resolve_hosts(hostnames: list) -> list[ResolvedHost]:
     return out
 
 
-def public_ip_via_tunnel(timeout: float = 10.0) -> str:
+def public_ip_via_tunnel(timeout: float = 8.0) -> str:
     """Verify tunnel connectivity through the engine's local probe listener."""
     proxy = f"http://127.0.0.1:{PROBE_PORT}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    with opener.open("https://api.ipify.org", timeout=timeout) as r:
-        return r.read().decode().strip()
+    last_err: Optional[Exception] = None
+    for url in ("https://api.ipify.org", "https://icanhazip.com", "http://api.ipify.org"):
+        try:
+            with opener.open(url, timeout=timeout) as r:
+                ip = r.read().decode().strip()
+                if ip:
+                    return ip
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    assert last_err is not None
+    raise last_err
 
+
+# ---------- Windows System Proxy ----------
 
 _REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 _PROXY_OVERRIDE = "localhost;127.*;10.*;172.16.*;192.168.*;*.local;*.ir;<local>"
@@ -131,8 +145,8 @@ def _notify_wininet() -> None:
         return
     try:
         wininet = ctypes.windll.wininet
-        wininet.InternetSetOptionW(0, 39, 0, 0)
-        wininet.InternetSetOptionW(0, 37, 0, 0)
+        wininet.InternetSetOptionW(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+        wininet.InternetSetOptionW(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
     except Exception:  # noqa: BLE001
         pass
 
@@ -177,6 +191,8 @@ def set_system_proxy(enable: bool, port: int = PROXY_PORT, bypass_iran: bool = T
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
     _notify_wininet()
 
+
+# ---------- Latency Probing ----------
 
 intercepted: list = []
 _TLS = ssl.create_default_context()
@@ -231,3 +247,92 @@ async def tcp_ping_async(host: str, port: int = 443, timeout: float = 3.0) -> Op
         return None
     finally:
         sock.close()
+
+
+def _free_ports(count: int) -> list[int]:
+    ports: list[int] = []
+    socks: list[socket.socket] = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            socks.append(s)
+    finally:
+        for s in socks:
+            s.close()
+    return ports
+
+
+def probe_v2ray_nodes(nodes: list, engine_exe: Path, timeout: float = 5.0) -> dict[str, Optional[int]]:
+    """Measure real end-to-end tunnel latency (ms) for V2Ray/WireGuard nodes via one sing-box process."""
+    if not nodes or not engine_exe.is_file():
+        return {}
+    ports = _free_ports(len(nodes))
+    inbounds, outbounds, endpoints, rules = [], [{"type": "direct", "tag": "direct"}], [], []
+    for i, n in enumerate(nodes):
+        in_tag, out_tag = f"in-{i}", f"out-{i}"
+        inbounds.append({"type": "mixed", "tag": in_tag, "listen": "127.0.0.1", "listen_port": ports[i]})
+        ob = dict(n.outbound)
+        ob["tag"] = out_tag
+        if ob.get("type") == "wireguard":
+            endpoints.append(ob)
+        else:
+            srv = str(ob.get("server") or "").strip()
+            if srv and not is_valid_public_ip(srv):
+                resolved = resolve_one(srv)
+                if resolved:
+                    if isinstance(ob.get("tls"), dict) and not ob["tls"].get("server_name"):
+                        ob["tls"]["server_name"] = srv
+                    ob["server"] = resolved
+            outbounds.append(ob)
+        rules.append({"inbound": [in_tag], "action": "route", "outbound": out_tag})
+
+    cfg: dict = {
+        "log": {"level": "error"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": "direct"},
+    }
+    if endpoints:
+        cfg["endpoints"] = endpoints
+
+    tf = Path(tempfile.gettempdir()) / f"ghodrat_probe_{os.getpid()}.json"
+    tf.write_text(json.dumps(cfg), encoding="utf-8")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [str(engine_exe), "run", "-c", str(tf)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    results: dict[str, Optional[int]] = {n.id: None for n in nodes}
+    try:
+        time.sleep(0.45)
+        if proc.poll() is not None:
+            return results
+
+        def _check(idx_node: tuple[int, object]) -> tuple[str, Optional[int]]:
+            idx, node = idx_node
+            p = f"http://127.0.0.1:{ports[idx]}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": p, "https": p}))
+            t0 = time.perf_counter()
+            try:
+                with opener.open("https://www.gstatic.com/generate_204", timeout=timeout) as r:
+                    if r.status in (200, 204):
+                        return node.id, max(1, round((time.perf_counter() - t0) * 1000))
+            except Exception:  # noqa: BLE001
+                pass
+            return node.id, None
+
+        with ThreadPoolExecutor(max_workers=min(len(nodes), 16)) as ex:
+            for nid, ms in ex.map(_check, enumerate(nodes)):
+                results[nid] = ms
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        tf.unlink(missing_ok=True)
+    return results

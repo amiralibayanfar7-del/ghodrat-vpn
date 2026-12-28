@@ -240,6 +240,42 @@ Endpoint = 198.44.142.51:443
         self.assertEqual(dc.wg_nodes[0].endpoint_ip, "146.70.62.66")
         self.assertEqual(dc.wg_nodes[0].wg_pubkey, "ServerPubKey123=")
 
+    def test_parse_mob_v2_group_level_wg_fields(self):
+        data = [
+            {
+                "id": 4,
+                "name": "US Central",
+                "country_code": "US",
+                "premium_only": 0,
+                "groups": [
+                    {
+                        "id": 40,
+                        "city": "Dallas",
+                        "nick": "BBQ",
+                        "pro": 0,
+                        "wg_pubkey": "DallasPubKey=",
+                        "wg_endpoint": "dfw-86-wg.whiskergalaxy.com",
+                        "ping_ip": "192.0.2.10",
+                    }
+                ],
+            }
+        ]
+        locs = w.parse_server_list(data)
+        self.assertEqual(len(locs), 1)
+        dc = locs[0].datacenters[0]
+        self.assertEqual(dc.wg_nodes[0].hostname, "dfw-86-wg.whiskergalaxy.com")
+        self.assertEqual(dc.wg_nodes[0].wg_pubkey, "DallasPubKey=")
+        self.assertEqual(dc.wg_nodes[0].endpoint_ip, "192.0.2.10")
+
+    def test_probe_v2ray_nodes_missing_engine_and_free_ports(self):
+        from pathlib import Path
+        import net_utils
+        ports = net_utils._free_ports(3)
+        self.assertEqual(len(ports), 3)
+        self.assertEqual(len(set(ports)), 3)
+        nodes = parse_links("vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=reality&sni=www.google.com&pbk=PUBKEY&sid=abcd#R1")
+        self.assertEqual(net_utils.probe_v2ray_nodes(nodes, Path("nonexistent_sing_box.exe")), {})
+
 
 if __name__ == "__main__":
     unittest.main()
