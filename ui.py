@@ -1,8 +1,8 @@
-"""Flet UI for Ghodrat VPN (قدرت) v2.0.2:
-- Supports VLESS / VMess / Trojan / Shadowsocks links & subscriptions (works on ADSL without Windscribe!)
-- Real end-to-end tunnel probing & automatic fallback to working V2Ray nodes
+"""Flet UI for Ghodrat VPN (قدرت) v2.1.0:
+- Nature-inspired layered mountain & aurora background with frosted-glass cards
+- Supports VLESS / VMess / Trojan / Shadowsocks / WireGuard links & subscriptions
 - Supports Windscribe WireGuard & HTTPS proxy accounts
-- Proxy mode (no admin, no TUN conflicts) + TUN mode (MTU 1400) + Iran (.ir) bypass
+- Proxy mode (no admin, no TUN conflicts) + TUN mode + Iran (.ir) bypass
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from secrets_store import SecretStore
 import single_instance
 from tray import TrayIcon
 from ui_texts import ACTIVE, STATE_COLORS, TEXTS, fmt_speed
+from ui_theme import render_nature_background
 from ui_ws import WsMixin
 from v2ray_parser import V2RayNode, fetch_subscription, load_nodes, parse_links, save_nodes
 from windscribe_api import WindscribeApi
@@ -64,7 +65,7 @@ class App(WsMixin):
         page.window.on_event = self.on_window
         page.theme = page.dark_theme = ft.Theme(color_scheme_seed="#10B981", font_family="Segoe UI")
         page.theme_mode = ft.ThemeMode.DARK if self.settings.dark_mode else ft.ThemeMode.LIGHT
-        page.padding = 16
+        page.padding = 0
         page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
         self.build()
         self.tray = TrayIcon(lambda: self.q.put(("show", "")), lambda: self.q.put(("quit", "")))
@@ -76,6 +77,31 @@ class App(WsMixin):
 
     def t(self, key: str) -> str:
         return TEXTS.get(self.settings.language, TEXTS["fa"]).get(key, key)
+
+    def _is_dark(self) -> bool:
+        return self.page.theme_mode == ft.ThemeMode.DARK
+
+    def _glass_bg(self) -> str:
+        return (
+            ft.Colors.with_opacity(0.54, "#061A18")
+            if self._is_dark()
+            else ft.Colors.with_opacity(0.72, "#F2FBF7")
+        )
+
+    def _glass_border(self) -> ft.Border:
+        return ft.Border.all(
+            1,
+            ft.Colors.with_opacity(0.20, "#6EE7B7" if self._is_dark() else "#059669"),
+        )
+
+    def _node_bg(self, selected: bool) -> str:
+        if selected:
+            return ft.Colors.with_opacity(0.30 if self._is_dark() else 0.24, "#10B981")
+        return (
+            ft.Colors.with_opacity(0.42, "#0B2421")
+            if self._is_dark()
+            else ft.Colors.with_opacity(0.62, "#FFFFFF")
+        )
 
     async def apply_icon(self) -> None:
         await asyncio.sleep(1)
@@ -103,25 +129,38 @@ class App(WsMixin):
             self.t("retry_saved"), icon=ft.Icons.REFRESH, width=340, visible=False, on_click=self.restore
         )
         self.login_sub = ft.Text(self.t("subtitle"), color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER)
+        self.login_card = ft.Container(
+            ft.Column(
+                [
+                    ft.Icon(ft.Icons.BOLT, size=62, color=ft.Colors.PRIMARY),
+                    ft.Text("قدرت | Ghodrat", size=28, weight=ft.FontWeight.BOLD),
+                    self.login_sub,
+                    self.v2ray_entry_btn,
+                    ft.Divider(height=8),
+                    self.in_user,
+                    self.in_pass,
+                    self.in_2fa,
+                    self.in_btn,
+                    self.in_err,
+                    self.retry_btn,
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=10,
+                tight=True,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+            padding=20,
+            border_radius=22,
+            bgcolor=self._glass_bg(),
+            border=self._glass_border(),
+            blur=ft.Blur(14, 14),
+        )
         self.login = ft.Column(
-            [
-                ft.Icon(ft.Icons.BOLT, size=68, color=ft.Colors.PRIMARY),
-                ft.Text("قدرت | Ghodrat", size=28, weight=ft.FontWeight.BOLD),
-                self.login_sub,
-                self.v2ray_entry_btn,
-                ft.Divider(height=8),
-                self.in_user,
-                self.in_pass,
-                self.in_2fa,
-                self.in_btn,
-                self.in_err,
-                self.retry_btn,
-            ],
+            [self.login_card],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             alignment=ft.MainAxisAlignment.CENTER,
-            spacing=10,
             expand=True,
-            scroll=ft.ScrollMode.AUTO,
         )
 
         self.power_icon = ft.Icon(ft.Icons.POWER_SETTINGS_NEW, size=46)
@@ -223,6 +262,25 @@ class App(WsMixin):
         self.profile_name = ft.Text(size=22, weight=ft.FontWeight.BOLD)
         self.profile_plan = ft.Text(size=16)
         self.profile_data = ft.Text(size=13, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.profile_card = ft.Container(
+            ft.Column(
+                [
+                    ft.Icon(ft.Icons.ACCOUNT_CIRCLE, size=92, color=ft.Colors.PRIMARY),
+                    self.profile_name,
+                    self.profile_plan,
+                    self.profile_data,
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=10,
+                tight=True,
+            ),
+            padding=24,
+            border_radius=22,
+            bgcolor=self._glass_bg(),
+            border=self._glass_border(),
+            blur=ft.Blur(14, 14),
+            alignment=ft.Alignment.CENTER,
+        )
         self.profile = ft.Column(
             [
                 ft.Row(
@@ -231,22 +289,39 @@ class App(WsMixin):
                         ft.Text("Profile / پروفایل", size=20, weight=ft.FontWeight.BOLD),
                     ]
                 ),
-                ft.Icon(ft.Icons.ACCOUNT_CIRCLE, size=92, color=ft.Colors.PRIMARY),
-                self.profile_name,
-                self.profile_plan,
-                self.profile_data,
+                self.profile_card,
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=10,
+            spacing=14,
             expand=True,
             visible=False,
+        )
+
+        self.panel_card = ft.Container(
+            ft.Column(
+                [
+                    self.mode_dd,
+                    self.bypass_sw,
+                    ft.Row([self.tab_v2ray_btn, self.tab_ws_btn], spacing=8),
+                    self.v2ray_panel,
+                    self.ws_panel,
+                ],
+                spacing=8,
+                expand=True,
+            ),
+            padding=12,
+            border_radius=20,
+            bgcolor=self._glass_bg(),
+            border=self._glass_border(),
+            blur=ft.Blur(14, 14),
+            expand=True,
         )
 
         self.main = ft.Column(
             [
                 ft.Row(
                     [
-                        ft.Text("قدرت v2.0.2", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
+                        ft.Text("قدرت v2.1.0", size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
                         ft.Container(expand=True),
                         ft.IconButton(ft.Icons.TRANSLATE, tooltip="FA / EN", on_click=self.toggle_lang),
                         ft.IconButton(ft.Icons.PERSON_OUTLINE, tooltip="Profile", on_click=self.show_profile),
@@ -260,11 +335,7 @@ class App(WsMixin):
                 self.info,
                 self.download_btn,
                 self.speed_text,
-                self.mode_dd,
-                self.bypass_sw,
-                ft.Row([self.tab_v2ray_btn, self.tab_ws_btn], spacing=8),
-                self.v2ray_panel,
-                self.ws_panel,
+                self.panel_card,
                 self.button,
                 self.footer_txt,
             ],
@@ -280,6 +351,15 @@ class App(WsMixin):
             self.t("scan_all"), icon=ft.Icons.REFRESH, width=390, height=46, on_click=self.start_scan
         )
         self.ranked = ft.ListView(expand=True, spacing=6)
+        self.ranking_card = ft.Container(
+            self.ranked,
+            padding=10,
+            border_radius=18,
+            bgcolor=self._glass_bg(),
+            border=self._glass_border(),
+            blur=ft.Blur(14, 14),
+            expand=True,
+        )
         self.ranking = ft.Column(
             [
                 ft.Row(
@@ -290,7 +370,7 @@ class App(WsMixin):
                 ),
                 self.scan_text,
                 self.scan_bar,
-                self.ranked,
+                self.ranking_card,
                 self.scan_btn,
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -300,7 +380,24 @@ class App(WsMixin):
         )
 
         self.busy = ft.Container(ft.ProgressRing(), alignment=ft.Alignment.CENTER, expand=True)
-        self.page.add(self.busy, self.login, self.main, self.ranking, self.profile)
+        self.bg_image = ft.Image(
+            src=render_nature_background(dark=self.settings.dark_mode),
+            fit=ft.BoxFit.COVER,
+            expand=True,
+        )
+        self.page.add(
+            ft.Stack(
+                [
+                    self.bg_image,
+                    ft.Container(
+                        ft.Stack([self.busy, self.login, self.main, self.ranking, self.profile], expand=True),
+                        padding=16,
+                        expand=True,
+                    ),
+                ],
+                expand=True,
+            )
+        )
         self.login.visible = False
         self.set_state("idle")
 
@@ -358,7 +455,8 @@ class App(WsMixin):
                     ),
                     padding=10,
                     border_radius=12,
-                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_sel else ft.Colors.SURFACE_CONTAINER,
+                    bgcolor=self._node_bg(is_sel),
+                    border=self._glass_border(),
                     ink=True,
                     on_click=lambda _e, node=n: self.select_node(node),
                 )
@@ -674,8 +772,13 @@ class App(WsMixin):
         self.state = state
         color = STATE_COLORS[state]
         self.title.value, self.title.color, self.info.value = self.t(state), color, info
-        self.core.bgcolor = ft.Colors.with_opacity(0.25, color)
-        self.halo.bgcolor = ft.Colors.with_opacity(0.10, color)
+        self.core.bgcolor = ft.Colors.with_opacity(0.28, color)
+        self.halo.bgcolor = ft.Colors.with_opacity(0.14, color)
+        self.halo.shadow = (
+            ft.BoxShadow(blur_radius=26, spread_radius=2, color=ft.Colors.with_opacity(0.38, color))
+            if state in ACTIVE
+            else None
+        )
         self.power_icon.color = color
         self.spinner.visible = state in ("connecting", "reconnecting")
         self.download_btn.visible = state == "error" and not ENGINE_EXE.is_file()
@@ -686,9 +789,16 @@ class App(WsMixin):
 
     def theme(self, _e=None) -> None:
         dark = self.page.theme_mode == ft.ThemeMode.DARK
-        self.settings.dark_mode = not dark
+        new_dark = not dark
+        self.settings.dark_mode = new_dark
         save_settings(self.settings)
-        self.page.theme_mode = ft.ThemeMode.LIGHT if dark else ft.ThemeMode.DARK
+        self.page.theme_mode = ft.ThemeMode.DARK if new_dark else ft.ThemeMode.LIGHT
+        self.bg_image.src = render_nature_background(dark=new_dark)
+        glass_bg, glass_border = self._glass_bg(), self._glass_border()
+        for card in (self.login_card, self.panel_card, self.profile_card, self.ranking_card):
+            card.bgcolor = glass_bg
+            card.border = glass_border
+        self.render_nodes()
         self.page.update()
 
     def on_window(self, e) -> None:
