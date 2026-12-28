@@ -287,6 +287,38 @@ Endpoint = 198.44.142.51:443
         self.assertGreater(len(light_png), 5000)
         self.assertNotEqual(dark_png, light_png)
 
+    def test_amnezia_relay_prepends_junk_packets(self):
+        import socket
+        from amnezia_relay import AmneziaRelay
+
+        remote = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        remote.bind(("127.0.0.1", 0))
+        remote.settimeout(2.0)
+        r_port = remote.getsockname()[1]
+
+        relay = AmneziaRelay("127.0.0.1", r_port, junk_count=4, junk_min=40, junk_max=80)
+        l_ip, l_port = relay.start()
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(2.0)
+        try:
+            hs = b"\x01\x00\x00\x00" + b"A" * 144
+            client.sendto(hs, (l_ip, l_port))
+            received = []
+            for _ in range(5):
+                pkt, src = remote.recvfrom(4096)
+                received.append(pkt)
+            self.assertEqual(len(received), 5)
+            for junk in received[:4]:
+                self.assertTrue(40 <= len(junk) <= 80)
+            self.assertEqual(received[4], hs)
+            remote.sendto(b"\x02\x00\x00\x00" + b"B" * 88, src)
+            reply, _ = client.recvfrom(4096)
+            self.assertEqual(reply, b"\x02\x00\x00\x00" + b"B" * 88)
+        finally:
+            client.close()
+            relay.stop()
+            remote.close()
+
 
 if __name__ == "__main__":
     unittest.main()

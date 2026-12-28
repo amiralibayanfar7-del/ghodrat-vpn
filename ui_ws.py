@@ -143,6 +143,10 @@ class WsMixin:
         if known and dc:
             self.picked = True
             self.select(dc)
+        elif not known:
+            ip3_dc = next((d for d in self.usable[self.country.value] if d.wg_nodes and d.wg_nodes[0].ip3), None)
+            if ip3_dc:
+                self.select(ip3_dc)
 
     def show_profile(self, _e=None) -> None:
         self.screen(self.profile)
@@ -245,8 +249,9 @@ class WsMixin:
             async with limit:
                 try:
                     if d.wg_nodes and self.settings.ws_protocol == "wireguard":
-                        ping_target = d.wg_nodes[0].endpoint_ip or d.wg_nodes[0].hostname
-                        ms = await tcp_ping_async(ping_target, 443)
+                        n0 = d.wg_nodes[0]
+                        ping_target = n0.ip3 or n0.endpoint_ip or n0.hostname
+                        ms = await tcp_ping_async(ping_target, 80 if n0.ip3 else 443)
                     else:
                         ms = await best_latency_async(d.tunnel_hostnames)
                 except Exception:  # noqa: BLE001
@@ -329,11 +334,13 @@ class WsMixin:
         assert self.sess is not None
         priv, pub, dev = get_or_create_wg_keys(ENGINE_EXE, WG_KEYS_PATH)
         init_res = self.api.wg_init(self.sess.session_auth_hash, pub, dev)
-        node = dc.wg_nodes[0]
+        node = next((n for n in dc.wg_nodes if n.ip3), dc.wg_nodes[0])
         conn_res = self.api.wg_connect(self.sess.session_auth_hash, pub, node.hostname, dev)
+        target_ip = node.ip3 or node.endpoint_ip or node.ip or node.hostname
+        target_port = 80 if node.ip3 else 443
         peer: dict = {
-            "address": node.endpoint_ip or node.hostname,
-            "port": 443,
+            "address": target_ip,
+            "port": target_port,
             "public_key": node.wg_pubkey,
             "persistent_keepalive_interval": 25,
             "allowed_ips": list(init_res.allowed_ips),
@@ -355,5 +362,6 @@ class WsMixin:
                 "private_key": priv,
                 "mtu": 1380,
                 "peers": [peer],
+                "_amnezia_junk": True,
             },
         )
